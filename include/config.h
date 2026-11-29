@@ -1,0 +1,34 @@
+#ifndef FOCUSTUBE_CONFIG_H
+#define FOCUSTUBE_CONFIG_H
+
+#define FOCUSTUBE_VERSION "3.0.0"
+#define FOCUSTUBE_APP_ID "com.focustube.desktop"
+#define FOCUSTUBE_CATALOG_VERSION 25
+
+#define INVIDIOUS_INSTANCE_COUNT 5
+static const char * const INVIDIOUS_INSTANCES[INVIDIOUS_INSTANCE_COUNT] = {
+    "https://inv.tux.pizza",
+    "https://vid.puffyan.us",
+    "https://invidious.nerdvpn.de",
+    "https://iv.ggtyler.dev",
+    "https://invidious.lunar.icu"
+};
+
+/* Timeouts in milliseconds. */
+#define API_FETCH_TIMEOUT_MS 3500
+#define API_CONNECT_TIMEOUT_MS 3000
+
+#define YT_THUMBNAIL_BASE "https://i.ytimg.com/vi/"
+#define YT_THUMBNAIL_SUFFIX "/hqdefault.jpg"
+#define YT_THUMBNAIL_MAXRES "/maxresdefault.jpg"
+
+#define YT_EMBED_HOST "https://www.youtube.com"
+#define YT_EMBED_NOCookie_HOST "https://www.youtube-nocookie.com"
+
+#define WINDOW_DEFAULT_WIDTH 1280
+#define WINDOW_DEFAULT_HEIGHT 820
+#define WINDOW_MIN_WIDTH 940
+#define WINDOW_MIN_HEIGHT 620
+#define GRID_PAGE_SIZE 48
+
+#endif /* FOCUSTUBE_CONFIG_H */

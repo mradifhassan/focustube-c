@@ -1,0 +1,32 @@
+# FocusTube C style: GLib/GTK conventions with Allman braces.
+# Apply with: clang-format -i src/**/*.c include/**/*.h
+BasedOnStyle: LLVM
+Language: Cpp
+Standard: c++03
+
+IndentWidth: 4
+TabWidth: 4
+UseTab: Never
+ColumnLimit: 80
+
+BreakBeforeBraces: Allman
+PointerAlignment: Right
+DerivePointerAlignment: false
+
+AllowShortBlocksOnASingleLine: Empty
+AllowShortCaseLabelsOnASingleLine: false
+AllowShortFunctionsOnASingleLine: None
+AllowShortIfStatementsOnASingleLine: Never
+AllowShortLoopsOnASingleLine: false
+
+AlignAfterOpenBracket: Align
+BinPackArguments: true
+BinPackParameters: true
+BreakBeforeBinaryOperators: None
+BreakStringLiterals: true
+
+SpaceBeforeParens: ControlStatements
+SpacesBeforeTrailingComments: 1
+
+SortIncludes: Never
+IncludeBlocks: Preserve

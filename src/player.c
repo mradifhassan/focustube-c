@@ -1,0 +1,1351 @@
+/*
+ * FFmpeg demuxing/decoding with SDL2 audio output.
+ *
+ * ft_player_load_async() opens the stream on a GTask worker thread.  A decode
+ * thread then demuxes, converts audio to S16 stereo 48 kHz for SDL, and scales
+ * video to BGRA; frames are uploaded to a GdkTexture from the main thread.
+ * Video is paced against the audible audio clock, or a monotonic clock when
+ * there is no audio.  The decode thread only touches shared frame buffers
+ * under a mutex; every GTK call happens on the main thread.
+ */
+
+#include <string.h>
+#include <errno.h>
+
+#include "player.h"
+#include "app.h"
+#include "config.h"
+#include "api.h"
+
+#include <libavutil/opt.h>
+#include <libavutil/time.h>
+#include <libavutil/imgutils.h>
+#include <libavutil/mathematics.h>
+#include <libavutil/hwcontext.h>
+#include <gdk/gdk.h>
+
+#define AUDIO_OUT_RATE  48000
+#define AUDIO_OUT_CH    2
+
+static gboolean push_frame_idle(gpointer user_data);
+
+static void
+ensure_network_init(void)
+{
+    static gsize done = 0;
+    if (g_once_init_enter(&done)) {
+        avformat_network_init();
+        g_once_init_leave(&done, 1);
+    }
+}
+
+/* FFmpeg calls this while blocked in av_read_frame().  Returning non-zero
+ * aborts the read so a seek does not wait behind a stalled HTTPS request; the
+ * seeking_now guard keeps it from aborting av_seek_frame() itself. */
+static int
+player_interrupt_cb(void *opaque)
+{
+    FtPlayer *p = opaque;
+    if (!p)
+        return 0;
+    return p->quit || (p->seek_pending && !p->seeking_now);
+}
+
+/* Must run after every input is opened. */
+static void
+player_install_interrupt(FtPlayer *p)
+{
+    AVIOInterruptCB cb = { player_interrupt_cb, p };
+    if (p->fmt_ctx)
+        p->fmt_ctx->interrupt_callback = cb;
+    if (p->audio_fmt_ctx)
+        p->audio_fmt_ctx->interrupt_callback = cb;
+}
+
+/* Main thread only, after the decode thread has been joined. */
+static void
+player_close_media(FtPlayer *p)
+{
+    if (p->fmt_ctx)
+        avformat_close_input(&p->fmt_ctx);
+    if (p->audio_fmt_ctx)
+        avformat_close_input(&p->audio_fmt_ctx);
+    if (p->video_dec_ctx)
+        avcodec_free_context(&p->video_dec_ctx);
+    if (p->audio_dec_ctx)
+        avcodec_free_context(&p->audio_dec_ctx);
+    if (p->sws_ctx) {
+        sws_freeContext(p->sws_ctx);
+        p->sws_ctx = NULL;
+    }
+    if (p->swr_ctx) {
+        swr_free(&p->swr_ctx);
+    }
+    if (p->frame)
+        av_frame_free(&p->frame);
+    if (p->rgb_frame)
+        av_frame_free(&p->rgb_frame);
+    if (p->packet)
+        av_packet_free(&p->packet);
+    if (p->audio_packet)
+        av_packet_free(&p->audio_packet);
+    if (p->hw_device_ref)
+        av_buffer_unref(&p->hw_device_ref);
+    p->hw_decoding = FALSE;
+
+    p->video_stream_index = -1;
+    p->audio_stream_index = -1;
+    p->video_width = p->video_height = 0;
+    p->duration = 0;
+    p->read_audio_next = FALSE;
+    p->video_eof = FALSE;
+    p->audio_eof = FALSE;
+    p->seek_pending = FALSE;
+    p->seeking_now = FALSE;
+
+    if (p->audio_opened) {
+        SDL_ClearQueuedAudio(p->audio_dev);
+        SDL_CloseAudioDevice(p->audio_dev);
+        p->audio_dev = 0;
+        p->audio_opened = FALSE;
+        SDL_QuitSubSystem(SDL_INIT_AUDIO);
+    }
+    g_clear_pointer(&p->audio_buf, g_free);
+    p->audio_buf_samples = 0;
+
+    g_mutex_lock(&p->frame_lock);
+    g_clear_pointer(&p->front_buf, g_free);
+    g_clear_pointer(&p->back_buf, g_free);
+    p->frame_size = 0;
+    p->frame_stride = 0;
+    p->frame_posted = FALSE;
+    g_mutex_unlock(&p->frame_lock);
+}
+
+FtPlayer *
+ft_player_new(void)
+{
+    FtPlayer *p = g_new0(FtPlayer, 1);
+    p->state = FT_PLAYER_IDLE;
+    p->video_stream_index = -1;
+    p->audio_stream_index = -1;
+    p->audio_out_rate = AUDIO_OUT_RATE;
+    p->volume_pct = 100;
+    g_mutex_init(&p->frame_lock);
+    return p;
+}
+
+void
+ft_player_free(FtPlayer *p)
+{
+    if (!p) return;
+    ft_player_stop(p);
+    g_clear_pointer(&p->stream_url, g_free);
+    g_clear_pointer(&p->audio_url, g_free);
+    g_clear_object(&p->gtk_picture);
+    g_clear_object(&p->gtk_texture);
+    g_mutex_clear(&p->frame_lock);
+    g_free(p);
+}
+
+static gboolean
+player_open_audio(FtPlayer *p)
+{
+    if (p->audio_opened)
+        return TRUE;
+
+    if (SDL_InitSubSystem(SDL_INIT_AUDIO) < 0) {
+        g_warning("SDL audio init failed: %s", SDL_GetError());
+        return FALSE;
+    }
+
+    SDL_AudioSpec want, have;
+    SDL_zero(want);
+    want.freq = AUDIO_OUT_RATE;
+    want.format = AUDIO_S16SYS;
+    want.channels = AUDIO_OUT_CH;
+    want.samples = 1024;
+    want.callback = NULL;          /* queue-based via SDL_QueueAudio */
+
+    p->audio_dev = SDL_OpenAudioDevice(NULL, 0, &want, &have, 0);
+    if (!p->audio_dev) {
+        g_warning("SDL_OpenAudioDevice failed: %s", SDL_GetError());
+        SDL_QuitSubSystem(SDL_INIT_AUDIO);
+        return FALSE;
+    }
+
+    p->audio_opened = TRUE;
+    /* Unpaused only once the first video frame is on screen, so the soundtrack
+     * cannot run for seconds behind a black or frozen picture. */
+    SDL_PauseAudioDevice(p->audio_dev, 1);
+    return TRUE;
+}
+
+typedef struct {
+    FtPlayer *player;
+    gchar *url;
+    gchar *audio_url;          /* separate audio-only input, or NULL */
+    guint generation;
+
+    /* Owned until applied or discarded. */
+    AVFormatContext *fmt;
+    AVFormatContext *audio_fmt;
+    AVCodecContext *vdec;
+    AVCodecContext *adec;
+    int video_index;
+    int audio_index;
+    struct SwsContext *sws;
+    struct SwrContext *swr;
+    gint width, height;
+    gdouble duration;
+
+    AVBufferRef *hw_device;
+    gboolean hw_decoding;
+
+    gboolean ok;
+    gchar *error;
+
+    FtPlayerReadyFunc callback;
+    gpointer callback_data;
+} OpenResult;
+
+static void
+open_result_clear(OpenResult *r)
+{
+    if (r->fmt) avformat_close_input(&r->fmt);
+    if (r->audio_fmt) avformat_close_input(&r->audio_fmt);
+    if (r->vdec) avcodec_free_context(&r->vdec);
+    if (r->adec) avcodec_free_context(&r->adec);
+    if (r->sws) { sws_freeContext(r->sws); r->sws = NULL; }
+    if (r->swr) swr_free(&r->swr);
+    if (r->hw_device) av_buffer_unref(&r->hw_device);
+    g_clear_pointer(&r->error, g_free);
+}
+
+/* Picks VAAPI when the decoder offers it, otherwise the first format. */
+static enum AVPixelFormat
+vaapi_get_format(AVCodecContext *ctx, const enum AVPixelFormat *pix_fmts)
+{
+    (void)ctx;
+    for (const enum AVPixelFormat *p = pix_fmts; *p != AV_PIX_FMT_NONE; p++)
+        if (*p == AV_PIX_FMT_VAAPI)
+            return *p;
+    return pix_fmts[0];
+}
+
+static gboolean
+codec_supports_vaapi(const AVCodec *codec)
+{
+    for (int i = 0;; i++) {
+        const AVCodecHWConfig *cfg = avcodec_get_hw_config(codec, i);
+        if (!cfg)
+            break;
+        if (cfg->pix_fmt == AV_PIX_FMT_VAAPI &&
+            (cfg->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX))
+            return TRUE;
+    }
+    return FALSE;
+}
+
+static gboolean
+open_decoder(AVFormatContext *fmt, enum AVMediaType type, int *stream_index,
+             AVCodecContext **dec_ctx, AVBufferRef *hw_device,
+             gboolean *hw_used)
+{
+    *hw_used = FALSE;
+    *stream_index = av_find_best_stream(fmt, type, -1, -1, NULL, 0);
+    if (*stream_index < 0)
+        return FALSE;
+
+    AVCodecParameters *par = fmt->streams[*stream_index]->codecpar;
+    const AVCodec *codec = avcodec_find_decoder(par->codec_id);
+    if (!codec)
+        return FALSE;
+
+    *dec_ctx = avcodec_alloc_context3(codec);
+    if (!*dec_ctx)
+        return FALSE;
+
+    if (avcodec_parameters_to_context(*dec_ctx, par) < 0) {
+        avcodec_free_context(dec_ctx);
+        return FALSE;
+    }
+
+    /* Must be set before avcodec_open2(); 0 means auto (all cores). */
+    (*dec_ctx)->thread_count = 0;
+
+    if (type == AVMEDIA_TYPE_VIDEO && hw_device &&
+        codec_supports_vaapi(codec)) {
+        (*dec_ctx)->hw_device_ctx = av_buffer_ref(hw_device);
+        (*dec_ctx)->get_format = vaapi_get_format;
+        if (avcodec_open2(*dec_ctx, codec, NULL) >= 0) {
+            *hw_used = TRUE;
+            return TRUE;
+        }
+
+        /* VAAPI failed for this stream; retry on the CPU. */
+        avcodec_free_context(dec_ctx);
+        *dec_ctx = avcodec_alloc_context3(codec);
+        if (!*dec_ctx)
+            return FALSE;
+        if (avcodec_parameters_to_context(*dec_ctx, par) < 0) {
+            avcodec_free_context(dec_ctx);
+            return FALSE;
+        }
+        (*dec_ctx)->thread_count = 0;
+    }
+
+    if (avcodec_open2(*dec_ctx, codec, NULL) < 0) {
+        avcodec_free_context(dec_ctx);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+/* Opens one HTTP(S) input and reads its stream info.  Used for the video (or
+ * muxed) URL and, for adaptive quality, the audio-only URL. */
+static gboolean
+open_http_input(const gchar *url, AVFormatContext **out, const gchar *label,
+                gchar **error)
+{
+    AVDictionary *opts = NULL;
+    av_dict_set(&opts, "user_agent",
+                "Mozilla/5.0 (X11; Linux x86_64) FocusTube/3.0", 0);
+    av_dict_set(&opts, "reconnect", "1", 0);
+    av_dict_set(&opts, "reconnect_streamed", "1", 0);
+    av_dict_set(&opts, "reconnect_delay_max", "2", 0);
+    av_dict_set(&opts, "timeout", "10000000", 0);     /* microseconds */
+    av_dict_set(&opts, "rw_timeout", "10000000", 0);  /* network I/O stall */
+
+    /* A small buffer and short probe avoid several seconds of "Buffering...";
+     * 4 MB is roughly 1-2 seconds at these bitrates, and the demuxer keeps
+     * reading ahead while the first frames decode. */
+    av_dict_set(&opts, "buffer_size", "4194304", 0);
+    av_dict_set(&opts, "probesize", "2000000", 0);
+    av_dict_set(&opts, "analyzeduration", "1500000", 0);
+
+    int ret = avformat_open_input(out, url, NULL, &opts);
+    av_dict_free(&opts);
+    if (ret < 0) {
+        gchar errbuf[AV_ERROR_MAX_STRING_SIZE] = { 0 };
+        av_strerror(ret, errbuf, sizeof(errbuf));
+        *error = g_strdup_printf("cannot open %s (%s)", label, errbuf);
+        return FALSE;
+    }
+
+    if (avformat_find_stream_info(*out, NULL) < 0) {
+        *error = g_strdup_printf("cannot read %s info", label);
+        avformat_close_input(out);
+        return FALSE;
+    }
+    return TRUE;
+}
+
+/* Worker thread: all blocking network and codec setup, into res. */
+static void
+open_worker(GTask *task, gpointer source, gpointer task_data,
+            GCancellable *cancellable)
+{
+    (void)task; (void)source; (void)cancellable;
+    OpenResult *r = task_data;
+
+    ensure_network_init();
+
+    if (!open_http_input(r->url, &r->fmt, "video stream", &r->error))
+        return;
+
+    /* Adaptive YouTube formats deliver picture and sound as two independent
+     * streams; muxed progressive streams (audio_url == NULL) use one. */
+    if (r->audio_url &&
+        !open_http_input(r->audio_url, &r->audio_fmt, "audio stream",
+                         &r->error))
+        return;
+
+    /* VAAPI when available; otherwise CPU decoding. */
+    AVBufferRef *hw_device = NULL;
+    if (av_hwdevice_ctx_create(&hw_device, AV_HWDEVICE_TYPE_VAAPI,
+                               NULL, NULL, 0) < 0)
+        hw_device = NULL;
+
+    gboolean hw_video = FALSE, hw_audio = FALSE;
+    gboolean have_video = open_decoder(r->fmt, AVMEDIA_TYPE_VIDEO,
+                                       &r->video_index, &r->vdec,
+                                       hw_device, &hw_video);
+    gboolean have_audio = open_decoder(r->audio_fmt ? r->audio_fmt : r->fmt,
+                                       AVMEDIA_TYPE_AUDIO,
+                                       &r->audio_index, &r->adec,
+                                       NULL, &hw_audio);
+
+    r->hw_device = hw_device;
+    r->hw_decoding = hw_video;
+    if (!hw_video && r->hw_device)
+        av_buffer_unref(&r->hw_device);
+
+    if (r->audio_url && !have_audio) {
+        r->error = g_strdup("audio stream has no playable audio");
+        return;
+    }
+    if (!have_video && !have_audio) {
+        r->error = g_strdup("stream has no playable audio or video");
+        return;
+    }
+
+    if (have_video) {
+        AVCodecParameters *par = r->fmt->streams[r->video_index]->codecpar;
+        r->width = par->width > 0 ? par->width : r->vdec->width;
+        r->height = par->height > 0 ? par->height : r->vdec->height;
+        if (r->width <= 0 || r->height <= 0) {
+            r->error = g_strdup("invalid video dimensions");
+            return;
+        }
+
+        /* Hardware frames only reveal their transfer format on the first
+         * decoded frame, so the scaler is created lazily in the decode loop. */
+        if (!r->hw_decoding) {
+            r->sws = sws_getContext(r->width, r->height, r->vdec->pix_fmt,
+                                    r->width, r->height, AV_PIX_FMT_BGRA,
+                                    SWS_BILINEAR, NULL, NULL, NULL);
+            if (!r->sws) {
+                r->error = g_strdup("cannot create video scaler");
+                return;
+            }
+        }
+    }
+
+    if (have_audio) {
+        AVChannelLayout in_layout = { 0 };
+        if (r->adec->ch_layout.nb_channels > 0)
+            av_channel_layout_copy(&in_layout, &r->adec->ch_layout);
+        else
+            av_channel_layout_default(&in_layout, 2);
+
+        AVChannelLayout out_layout = AV_CHANNEL_LAYOUT_STEREO;
+        int err = swr_alloc_set_opts2(&r->swr,
+                                      &out_layout, AV_SAMPLE_FMT_S16, AUDIO_OUT_RATE,
+                                      &in_layout, r->adec->sample_fmt,
+                                      r->adec->sample_rate, 0, NULL);
+        av_channel_layout_uninit(&in_layout);
+
+        if (err < 0 || !r->swr || swr_init(r->swr) < 0) {
+            if (r->swr) swr_free(&r->swr);
+            r->error = g_strdup("cannot create audio resampler");
+            return;
+        }
+    }
+
+    if (r->fmt->duration != AV_NOPTS_VALUE && r->fmt->duration > 0) {
+        r->duration = (gdouble)r->fmt->duration / AV_TIME_BASE;
+    } else if (r->video_index >= 0) {
+        AVStream *s = r->fmt->streams[r->video_index];
+        if (s->duration != AV_NOPTS_VALUE)
+            r->duration = (gdouble)s->duration * av_q2d(s->time_base);
+    }
+    /* Video-only inputs sometimes omit their duration; the audio track
+     * usually carries it. */
+    if (r->duration <= 0 && r->audio_fmt &&
+        r->audio_fmt->duration != AV_NOPTS_VALUE &&
+        r->audio_fmt->duration > 0)
+        r->duration = (gdouble)r->audio_fmt->duration / AV_TIME_BASE;
+
+    r->ok = TRUE;
+}
+
+/* Main thread: adopt or discard the worker result. */
+static void
+open_done(GObject *source, GAsyncResult *res, gpointer user_data)
+{
+    (void)source;
+    OpenResult *r = user_data;
+    FtPlayer *p = r->player;
+
+    /* A newer load or stop happened while opening.  Report an error so
+     * callers can release their references. */
+    if (r->generation != p->load_generation) {
+        open_result_clear(r);
+        if (r->callback)
+            r->callback(FALSE, "cancelled", r->callback_data);
+        g_free(r->url);
+        g_free(r->audio_url);
+        g_free(r);
+        return;
+    }
+
+    if (!r->ok) {
+        gchar *msg = g_strdup(r->error ? r->error : "cannot open stream");
+        open_result_clear(r);
+        p->state = FT_PLAYER_ERROR;
+        if (r->callback)
+            r->callback(FALSE, msg, r->callback_data);
+        g_free(msg);
+        g_free(r->url);
+        g_free(r->audio_url);
+        g_free(r);
+        return;
+    }
+
+    p->fmt_ctx = r->fmt;
+    p->audio_fmt_ctx = r->audio_fmt;
+    p->video_dec_ctx = r->vdec;
+    p->audio_dec_ctx = r->adec;
+    p->video_stream_index = r->video_index;
+    p->audio_stream_index = r->audio_index;
+    p->sws_ctx = r->sws;
+    p->swr_ctx = r->swr;
+    p->video_width = r->width;
+    p->video_height = r->height;
+    p->duration = r->duration;
+    p->hw_device_ref = r->hw_device;
+    p->hw_decoding = r->hw_decoding;
+    player_install_interrupt(p);
+    g_message("video decode path: %s (%dx%d, %s audio)",
+              p->hw_decoding ? "VAAPI" : "software",
+              p->video_width, p->video_height,
+              p->audio_fmt_ctx ? "split" : "muxed");
+
+    r->fmt = NULL;
+    r->audio_fmt = NULL;
+    r->vdec = NULL;
+    r->adec = NULL;
+    r->sws = NULL;
+    r->swr = NULL;
+    r->hw_device = NULL;
+
+    p->frame = av_frame_alloc();
+    p->packet = av_packet_alloc();
+    if (p->audio_fmt_ctx)
+        p->audio_packet = av_packet_alloc();
+    if (p->hw_decoding)
+        p->rgb_frame = av_frame_alloc();
+
+    if (p->video_stream_index >= 0) {
+        int stride = p->video_width * 4;
+        gsize size = (gsize)stride * (gsize)p->video_height;
+
+        g_mutex_lock(&p->frame_lock);
+        p->frame_stride = stride;
+        p->frame_size = size;
+        p->front_buf = g_malloc0(size);
+        p->back_buf = g_malloc0(size);
+        p->frame_posted = FALSE;
+        g_mutex_unlock(&p->frame_lock);
+    }
+
+    p->await_first_frame = p->video_stream_index >= 0 ? 1 : 0;
+    if (p->audio_stream_index >= 0)
+        player_open_audio(p);
+
+    p->audio_clock = 0;
+    p->video_clock = 0;
+    p->external_clock = 0;
+    p->sync_start_us = g_get_monotonic_time();
+    p->sync_start_pts = 0;
+    p->seek_pending = FALSE;
+    p->state = FT_PLAYER_IDLE;
+
+    FtPlayerReadyFunc cb = r->callback;
+    gpointer cb_data = r->callback_data;
+    g_free(r->url);
+    g_free(r->audio_url);
+    g_free(r);
+
+    if (cb)
+        cb(TRUE, NULL, cb_data);
+}
+
+static void
+player_load_async(FtPlayer *player, const gchar *stream_url,
+                  const gchar *audio_url, GtkWidget *video_area,
+                  FtPlayerReadyFunc callback, gpointer user_data)
+{
+    g_return_if_fail(player && stream_url);
+
+    ft_player_stop(player);
+
+    player->stream_url = g_strdup(stream_url);
+    player->audio_url = g_strdup(audio_url);
+    if (video_area)
+        player->gtk_picture = g_object_ref(video_area);
+    player->state = FT_PLAYER_LOADING;
+
+    OpenResult *r = g_new0(OpenResult, 1);
+    r->player = player;
+    r->url = g_strdup(stream_url);
+    r->audio_url = g_strdup(audio_url);
+    r->generation = player->load_generation;
+    r->video_index = -1;
+    r->audio_index = -1;
+    r->callback = callback;
+    r->callback_data = user_data;
+
+    GTask *task = g_task_new(NULL, NULL, open_done, r);
+    g_task_set_task_data(task, r, NULL);   /* freed in open_done() */
+    g_task_run_in_thread(task, open_worker);
+    g_object_unref(task);
+}
+
+void
+ft_player_load_async(FtPlayer *player, const gchar *stream_url,
+                     GtkWidget *video_area, FtPlayerReadyFunc callback,
+                     gpointer user_data)
+{
+    player_load_async(player, stream_url, NULL, video_area, callback,
+                      user_data);
+}
+
+void
+ft_player_load_async2(FtPlayer *player, const gchar *stream_url,
+                      const gchar *audio_url, GtkWidget *video_area,
+                      FtPlayerReadyFunc callback, gpointer user_data)
+{
+    player_load_async(player, stream_url, audio_url, video_area, callback,
+                      user_data);
+}
+
+gboolean
+ft_player_load(FtPlayer *player, const gchar *stream_url, GtkWidget *video_area)
+{
+    g_return_val_if_fail(player && stream_url, FALSE);
+
+    ft_player_stop(player);
+    player->stream_url = g_strdup(stream_url);
+    if (video_area)
+        player->gtk_picture = g_object_ref(video_area);
+
+    OpenResult r = { 0 };
+    r.player = player;
+    r.url = (gchar *)stream_url;
+    r.generation = player->load_generation;
+    r.video_index = -1;
+    r.audio_index = -1;
+    open_worker(NULL, NULL, &r, NULL);
+
+    if (!r.ok) {
+        g_warning("player load failed: %s", r.error ? r.error : "unknown");
+        open_result_clear(&r);
+        player->state = FT_PLAYER_ERROR;
+        return FALSE;
+    }
+
+    player->fmt_ctx = r.fmt;
+    player->audio_fmt_ctx = r.audio_fmt;
+    player->video_dec_ctx = r.vdec;
+    player->audio_dec_ctx = r.adec;
+    player->video_stream_index = r.video_index;
+    player->audio_stream_index = r.audio_index;
+    player->sws_ctx = r.sws;
+    player->swr_ctx = r.swr;
+    player->video_width = r.width;
+    player->video_height = r.height;
+    player->duration = r.duration;
+    player->hw_device_ref = r.hw_device;
+    player->hw_decoding = r.hw_decoding;
+    r.hw_device = NULL;
+    player_install_interrupt(player);
+    g_message("video decode path: %s (%dx%d)",
+              player->hw_decoding ? "VAAPI" : "software",
+              player->video_width, player->video_height);
+
+    player->frame = av_frame_alloc();
+    player->packet = av_packet_alloc();
+    if (player->audio_fmt_ctx)
+        player->audio_packet = av_packet_alloc();
+    if (player->hw_decoding)
+        player->rgb_frame = av_frame_alloc();
+
+    if (player->video_stream_index >= 0) {
+        int stride = player->video_width * 4;
+        gsize size = (gsize)stride * (gsize)player->video_height;
+        g_mutex_lock(&player->frame_lock);
+        player->frame_stride = stride;
+        player->frame_size = size;
+        player->front_buf = g_malloc0(size);
+        player->back_buf = g_malloc0(size);
+        player->frame_posted = FALSE;
+        g_mutex_unlock(&player->frame_lock);
+    }
+
+    player->await_first_frame = player->video_stream_index >= 0 ? 1 : 0;
+    if (player->audio_stream_index >= 0)
+        player_open_audio(player);
+
+    player->sync_start_us = g_get_monotonic_time();
+    player->state = FT_PLAYER_IDLE;
+    return TRUE;
+}
+
+void
+ft_player_play(FtPlayer *p)
+{
+    if (!p) return;
+
+    /* Play can arrive while the stream is still loading; there is nothing to
+     * read yet, and open_done() calls play again, so ignoring it is safe. */
+    if (!p->fmt_ctx || !p->packet)
+        return;
+
+    /* Re-anchor the fallback clock at the resume position, or the pause would
+     * be counted as playback time and video frames would race. */
+    gboolean was_paused = p->state == FT_PLAYER_PAUSED;
+    gdouble resume_pos = was_paused ? ft_player_get_position(p) : 0;
+
+    /* Replay after EOF: join the finished thread, rewind, start a new one. */
+    if (p->state == FT_PLAYER_ENDED && p->thread) {
+        SDL_WaitThread(p->thread, NULL);
+        p->thread = NULL;
+        p->seek_target = 0;
+        p->seek_pending = TRUE;
+        p->external_clock = 0;
+    }
+
+    if (was_paused && p->thread) {
+        p->sync_start_us = g_get_monotonic_time();
+        p->sync_start_pts = resume_pos;
+        p->external_clock = resume_pos;
+    }
+
+    /* Audio-only media clears this flag at load time. */
+    if (p->audio_opened && !g_atomic_int_get(&p->await_first_frame))
+        SDL_PauseAudioDevice(p->audio_dev, 0);
+    p->state = FT_PLAYER_PLAYING;
+    if (!p->thread)
+        ft_player_start_decode(p);
+}
+
+void
+ft_player_pause(FtPlayer *p)
+{
+    if (!p) return;
+    p->state = FT_PLAYER_PAUSED;
+    if (p->audio_opened)
+        SDL_PauseAudioDevice(p->audio_dev, 1);
+}
+
+void
+ft_player_stop(FtPlayer *p)
+{
+    if (!p) return;
+
+    p->load_generation++;
+
+    p->quit = TRUE;
+    if (p->thread) {
+        SDL_WaitThread(p->thread, NULL);
+        p->thread = NULL;
+    }
+    p->quit = FALSE;
+
+    /* Drop a queued frame upload before the buffers are released, or the idle
+     * callback would read front_buf after it is freed.  The decode thread is
+     * joined, so no new idle can be posted from here on. */
+    if (p->frame_idle_id > 0) {
+        g_source_remove(p->frame_idle_id);
+        p->frame_idle_id = 0;
+    }
+
+    player_close_media(p);
+    g_clear_object(&p->gtk_picture);
+    g_clear_pointer(&p->stream_url, g_free);
+    g_clear_pointer(&p->audio_url, g_free);
+
+    p->state = FT_PLAYER_IDLE;
+    p->audio_clock = 0;
+    p->video_clock = 0;
+    p->external_clock = 0;
+    p->seek_pending = FALSE;
+    p->seek_skip_until = 0;
+}
+
+void
+ft_player_seek(FtPlayer *p, gdouble seconds)
+{
+    if (!p || !p->fmt_ctx || !p->packet || seconds < 0)
+        return;
+
+    /* After EOF the decode thread has exited; join it so the seek can start a
+     * new one. */
+    if (p->state == FT_PLAYER_ENDED && p->thread) {
+        SDL_WaitThread(p->thread, NULL);
+        p->thread = NULL;
+    }
+
+    p->seek_target = seconds;
+    p->seek_pending = TRUE;
+    if (p->state == FT_PLAYER_ENDED || p->state == FT_PLAYER_IDLE) {
+        p->state = FT_PLAYER_PLAYING;
+        if (!p->thread)
+            ft_player_start_decode(p);
+    }
+}
+
+void
+ft_player_set_volume(FtPlayer *p, gdouble volume)
+{
+    if (!p)
+        return;
+    if (volume < 0) volume = 0;
+    if (volume > 1) volume = 1;
+    g_atomic_int_set(&p->volume_pct, (gint)(volume * 100.0 + 0.5));
+}
+
+gdouble
+ft_player_get_volume(FtPlayer *p)
+{
+    return p ? g_atomic_int_get(&p->volume_pct) / 100.0 : 1.0;
+}
+
+gdouble
+ft_player_get_duration(FtPlayer *p)
+{
+    return p ? p->duration : 0;
+}
+
+static gdouble
+audible_audio_clock(FtPlayer *p)
+{
+    if (!p->audio_opened || !p->audio_dev)
+        return -1;
+
+    /* While waiting for the first video frame the device is paused, so queued
+     * audio never drains; report unavailable and use the monotonic clock. */
+    if (g_atomic_int_get(&p->await_first_frame))
+        return -1;
+
+    /* No meaningful audio clock before the first audio frame; returning 0
+     * would make every early video frame wait out the pacing guard. */
+    if (p->audio_clock <= 0)
+        return -1;
+
+    guint queued = SDL_GetQueuedAudioSize(p->audio_dev);
+
+    /* An empty queue means the device consumed everything we decoded, so the
+     * audio clock cannot advance; callers fall back to the monotonic clock. */
+    if (queued == 0)
+        return -1;
+
+    gdouble bytes_per_sec = (gdouble)AUDIO_OUT_RATE * AUDIO_OUT_CH * 2;
+    return p->audio_clock - (gdouble)queued / bytes_per_sec;
+}
+
+gdouble
+ft_player_get_position(FtPlayer *p)
+{
+    if (!p) return 0;
+
+    gdouble t;
+
+    /* With split inputs the audio and video timelines need not share an origin
+     * after a seek, so report position on the audio timeline; a video keyframe
+     * would otherwise make the playhead jump by seconds. */
+    if (p->audio_stream_index >= 0) {
+        gdouble ac = audible_audio_clock(p);
+        t = (ac >= 0) ? ac : p->audio_clock;
+    } else if (p->video_clock > 0) {
+        t = p->video_clock;
+    } else {
+        t = p->external_clock;
+    }
+
+    if (t < 0) t = 0;
+    if (p->duration > 0 && t > p->duration) t = p->duration;
+    return t;
+}
+
+FtPlayerState
+ft_player_get_state(FtPlayer *p)
+{
+    return p ? p->state : FT_PLAYER_IDLE;
+}
+
+static gboolean
+push_frame_idle(gpointer user_data)
+{
+    FtPlayer *p = user_data;
+    guint8 *snapshot = NULL;
+    gsize size = 0;
+    gint stride = 0, w = 0, h = 0;
+
+    g_mutex_lock(&p->frame_lock);
+    p->frame_idle_id = 0;
+    if (p->front_buf && p->frame_size > 0) {
+        size = p->frame_size;
+        stride = p->frame_stride;
+        w = p->video_width;
+        h = p->video_height;
+        snapshot = g_malloc(size);
+        memcpy(snapshot, p->front_buf, size);
+    }
+    p->frame_posted = FALSE;
+    g_mutex_unlock(&p->frame_lock);
+
+    if (!snapshot)
+        return G_SOURCE_REMOVE;
+
+    if (p->gtk_picture && w > 0 && h > 0 && stride > 0) {
+        GBytes *bytes = g_bytes_new_take(snapshot, size);
+        GdkTexture *tex = gdk_memory_texture_new(w, h, GDK_MEMORY_DEFAULT,
+                                                 bytes, stride);
+        g_bytes_unref(bytes);
+
+        g_clear_object(&p->gtk_texture);
+        p->gtk_texture = tex;
+        gtk_picture_set_paintable(GTK_PICTURE(p->gtk_picture),
+                                  GDK_PAINTABLE(tex));
+    } else {
+        g_free(snapshot);
+    }
+
+    /* First picture after load/seek is on screen: let the soundtrack start.
+     * Running on the main thread means the texture is already committed. */
+    if (g_atomic_int_compare_and_exchange(&p->await_first_frame, 1, 0) &&
+        p->audio_opened && p->state == FT_PLAYER_PLAYING)
+        SDL_PauseAudioDevice(p->audio_dev, 0);
+
+    return G_SOURCE_REMOVE;
+}
+
+/* Worker swap + schedule main-thread upload (at most one idle queued). */
+static void
+publish_video_frame(FtPlayer *p)
+{
+    gboolean post = FALSE;
+
+    g_mutex_lock(&p->frame_lock);
+    if (p->front_buf && p->back_buf) {
+        guint8 *tmp = p->front_buf;
+        p->front_buf = p->back_buf;
+        p->back_buf = tmp;
+        if (!p->frame_posted) {
+            p->frame_posted = TRUE;
+            post = TRUE;
+        }
+    }
+    g_mutex_unlock(&p->frame_lock);
+
+    if (post) {
+        /* Tracked so ft_player_stop() can cancel it before freeing the frame
+         * buffers.  frame_posted stays TRUE until the callback runs, so at
+         * most one idle is queued. */
+        g_mutex_lock(&p->frame_lock);
+        p->frame_idle_id = g_idle_add_full(G_PRIORITY_DEFAULT,
+                                           push_frame_idle, p, NULL);
+        g_mutex_unlock(&p->frame_lock);
+    }
+}
+
+static void
+do_seek(FtPlayer *p)
+{
+    gdouble target = p->seek_target;
+    int64_t ts = (int64_t)(target * AV_TIME_BASE);
+
+    /* Allow the seek itself to run even though seek_pending is still set. */
+    p->seeking_now = TRUE;
+    if (av_seek_frame(p->fmt_ctx, -1, ts, AVSEEK_FLAG_BACKWARD) < 0)
+        g_warning("seek to %.2f failed", target);
+    if (p->audio_fmt_ctx &&
+        av_seek_frame(p->audio_fmt_ctx, -1, ts, AVSEEK_FLAG_BACKWARD) < 0)
+        g_warning("audio seek to %.2f failed", target);
+    p->seeking_now = FALSE;
+
+    if (p->video_dec_ctx) avcodec_flush_buffers(p->video_dec_ctx);
+    if (p->audio_dec_ctx) avcodec_flush_buffers(p->audio_dec_ctx);
+    if (p->swr_ctx) swr_convert(p->swr_ctx, NULL, 0, NULL, 0);
+
+    /* Mute and pause until the seek's first video frame is shown, otherwise
+     * audio starts over a frozen picture.  push_frame_idle() clears the flag. */
+    if (p->audio_opened) {
+        SDL_ClearQueuedAudio(p->audio_dev);
+        SDL_PauseAudioDevice(p->audio_dev, 1);
+    }
+    g_atomic_int_set(&p->await_first_frame,
+                     p->video_stream_index >= 0 ? 1 : 0);
+
+    p->video_eof = FALSE;
+    p->audio_eof = FALSE;
+    p->read_audio_next = FALSE;
+    p->audio_clock = target;
+    p->video_clock = target;
+    p->external_clock = target;
+    p->seek_skip_until = target;
+    p->sync_start_us = g_get_monotonic_time();
+    p->sync_start_pts = target;
+    p->seek_pending = FALSE;
+}
+
+/* Pace a video frame against the audible audio clock (or wall clock). */
+static void
+wait_for_frame_pts(FtPlayer *p, gdouble pts)
+{
+    gint guard = 0;
+    while (!p->quit && !p->seek_pending &&
+           p->state == FT_PLAYER_PLAYING && guard++ < 500) {
+        gdouble audible = audible_audio_clock(p);
+        if (audible >= 0) {
+            if (pts <= audible + 0.02)
+                return;
+        } else {
+            gdouble elapsed = (g_get_monotonic_time() - p->sync_start_us) / 1e6;
+            if (p->sync_start_pts + elapsed >= pts - 0.005)
+                return;
+        }
+        SDL_Delay(4);
+    }
+}
+
+/* Pull one decoded video frame, convert/publish it, and return TRUE.  FALSE
+ * means the decoder has no frame ready (EAGAIN/EOF) or playback was
+ * interrupted by a seek/quit. */
+static gboolean
+receive_video_frame(FtPlayer *p)
+{
+    if (p->quit || p->seek_pending)
+        return FALSE;
+
+    if (avcodec_receive_frame(p->video_dec_ctx, p->frame) < 0)
+        return FALSE;
+
+    AVStream *st = p->fmt_ctx->streams[p->video_stream_index];
+    gdouble pts = (gdouble)p->frame->best_effort_timestamp *
+                  av_q2d(st->time_base);
+
+    if (pts + 0.05 < p->seek_skip_until) {
+        av_frame_unref(p->frame);
+        return TRUE;
+    }
+
+    /* Pace before converting, so late frames do not burn CPU. */
+    wait_for_frame_pts(p, pts);
+
+    gdouble audible = audible_audio_clock(p);
+    if (audible >= 0 && pts + 0.5 < audible) {
+        /* More than half a second behind: drop the frame and let the decoder
+         * catch up instead of replaying a backlog after a network hiccup. */
+        av_frame_unref(p->frame);
+        return TRUE;
+    }
+
+    AVFrame *src = p->frame;
+    if (p->hw_decoding && p->frame->format == AV_PIX_FMT_VAAPI) {
+        if (!p->rgb_frame)
+            p->rgb_frame = av_frame_alloc();
+        if (p->rgb_frame)
+            av_frame_unref(p->rgb_frame);
+        if (!p->rgb_frame ||
+            av_hwframe_transfer_data(p->rgb_frame, p->frame, 0) < 0) {
+            av_frame_unref(p->frame);
+            return TRUE;
+        }
+        src = p->rgb_frame;
+    }
+
+    /* Hardware frames only expose their transfer format after the first
+     * frame, so the scaler is created here. */
+    if (!p->sws_ctx) {
+        p->sws_ctx = sws_getContext(
+            src->width, src->height, src->format,
+            p->video_width, p->video_height, AV_PIX_FMT_BGRA,
+            SWS_BILINEAR, NULL, NULL, NULL);
+    }
+
+    if (p->back_buf && p->sws_ctx) {
+        uint8_t *dst[4] = { p->back_buf, NULL, NULL, NULL };
+        int dst_linesize[4] = { p->frame_stride, 0, 0, 0 };
+        sws_scale(p->sws_ctx,
+                  (const uint8_t * const *)src->data,
+                  src->linesize, 0, src->height,
+                  dst, dst_linesize);
+        p->video_clock = pts;
+        p->external_clock = pts;
+        publish_video_frame(p);
+    }
+    av_frame_unref(p->frame);
+    if (p->rgb_frame)
+        av_frame_unref(p->rgb_frame);
+    return TRUE;
+}
+
+/* Feed one demuxed video packet to the decoder and publish every frame that
+ * comes out.  Video packets always come from fmt_ctx, even with split audio. */
+static void
+decode_video_packet(FtPlayer *p, AVPacket *pkt)
+{
+    /* avcodec_send_packet() returns EAGAIN while the decoder holds frames.
+     * Dropping the packet there starves the picture while audio plays, so
+     * drain a frame and retry the same packet. */
+    int guard = 0;
+    for (;;) {
+        if (p->quit || p->seek_pending)
+            return;
+        int ret = avcodec_send_packet(p->video_dec_ctx, pkt);
+        if (ret == AVERROR(EAGAIN)) {
+            if (!receive_video_frame(p) || ++guard > 16)
+                return;
+            continue;
+        }
+        if (ret < 0)
+            return;
+        break;
+    }
+
+    while (receive_video_frame(p))
+        ;
+}
+
+/* Pull one decoded audio frame, convert/queue it, and return TRUE. */
+static gboolean
+receive_audio_frame(FtPlayer *p, AVFormatContext *ctx)
+{
+    if (p->quit || p->seek_pending)
+        return FALSE;
+
+    if (avcodec_receive_frame(p->audio_dec_ctx, p->frame) < 0)
+        return FALSE;
+
+    AVStream *st = ctx->streams[p->audio_stream_index];
+    gdouble pts = (gdouble)p->frame->best_effort_timestamp *
+                  av_q2d(st->time_base);
+
+    if (pts + 0.05 < p->seek_skip_until) {
+        av_frame_unref(p->frame);
+        return TRUE;
+    }
+
+    if (p->swr_ctx && p->audio_opened) {
+        int in_rate = p->audio_dec_ctx->sample_rate > 0
+                          ? p->audio_dec_ctx->sample_rate
+                          : AUDIO_OUT_RATE;
+        int out_samples = (int)av_rescale_rnd(
+            swr_get_delay(p->swr_ctx, in_rate) + p->frame->nb_samples,
+            AUDIO_OUT_RATE, in_rate, AV_ROUND_UP);
+
+        gsize need = (gsize)out_samples * AUDIO_OUT_CH * 2;
+        if ((gint)need > p->audio_buf_samples) {
+            g_free(p->audio_buf);
+            p->audio_buf = g_malloc(need);
+            p->audio_buf_samples = (gint)need;
+        }
+
+        uint8_t *outbuf = p->audio_buf;
+        int got = swr_convert(p->swr_ctx, &outbuf, out_samples,
+                              (const uint8_t **)p->frame->data,
+                              p->frame->nb_samples);
+        if (got > 0) {
+            gsize bytes = (gsize)got * AUDIO_OUT_CH * 2;
+
+            /* Volume is applied to the S16 samples before queueing. */
+            gint volume = g_atomic_int_get(&p->volume_pct);
+            if (volume < 100) {
+                gint16 *samples = (gint16 *)p->audio_buf;
+                gsize n_samples = bytes / 2;
+                for (gsize i = 0; i < n_samples; i++)
+                    samples[i] = (gint16)(
+                        ((gint32)samples[i] * volume) / 100);
+            }
+
+            /* ~1.5 s cushion absorbs short network hiccups. */
+            gsize cushion = (AUDIO_OUT_RATE * AUDIO_OUT_CH * 2) * 3 / 2;
+            gboolean queued = FALSE;
+            if (g_atomic_int_get(&p->await_first_frame)) {
+                /* The device is paused until the first picture shows, so the
+                 * queue cannot drain.  Buffer up to 3 s, then drop frames
+                 * rather than blocking video demuxing and deadlocking. */
+                if (SDL_GetQueuedAudioSize(p->audio_dev) < cushion * 2) {
+                    SDL_QueueAudio(p->audio_dev, p->audio_buf, bytes);
+                    queued = TRUE;
+                }
+            } else {
+                while (!p->quit && !p->seek_pending &&
+                       SDL_GetQueuedAudioSize(p->audio_dev) > cushion)
+                    SDL_Delay(5);
+                SDL_QueueAudio(p->audio_dev, p->audio_buf, bytes);
+                queued = TRUE;
+            }
+
+            if (queued) {
+                p->audio_clock = pts +
+                    (gdouble)p->frame->nb_samples / (gdouble)in_rate;
+                p->external_clock = p->audio_clock;
+            }
+        }
+    }
+    av_frame_unref(p->frame);
+    return TRUE;
+}
+
+/* ctx is audio_fmt_ctx for adaptive streams or fmt_ctx for muxed files, and
+ * timestamps must come from that same input. */
+static void
+decode_audio_packet(FtPlayer *p, AVFormatContext *ctx, AVPacket *pkt)
+{
+    int guard = 0;
+    for (;;) {
+        if (p->quit || p->seek_pending)
+            return;
+        int ret = avcodec_send_packet(p->audio_dec_ctx, pkt);
+        if (ret == AVERROR(EAGAIN)) {
+            if (!receive_audio_frame(p, ctx) || ++guard > 16)
+                return;
+            continue;
+        }
+        if (ret < 0)
+            return;
+        break;
+    }
+
+    while (receive_audio_frame(p, ctx))
+        ;
+}
+
+/*
+ * With split inputs, audio is prioritised whenever its SDL queue drops below
+ * half a second, otherwise the inputs alternate.  This keeps sound ahead of the
+ * picture without starving video demuxing, and lets each side reach EOF on its
+ * own since the container durations can differ.
+ */
+static int
+player_read_next(FtPlayer *p, AVPacket **out_pkt, AVFormatContext **out_ctx)
+{
+    if (!p->audio_fmt_ctx) {
+        *out_pkt = p->packet;
+        *out_ctx = p->fmt_ctx;
+        int ret = av_read_frame(p->fmt_ctx, p->packet);
+        if (ret == AVERROR_EXIT && (p->seek_pending || p->quit))
+            return AVERROR(EAGAIN);
+        return ret;
+    }
+
+    if (p->video_eof && p->audio_eof)
+        return AVERROR_EOF;
+
+    gboolean take_audio;
+    if (p->video_eof) {
+        take_audio = TRUE;
+    } else if (p->audio_eof) {
+        take_audio = FALSE;
+    } else {
+        guint queued = (p->audio_opened && p->audio_dev)
+            ? SDL_GetQueuedAudioSize(p->audio_dev) : 0;
+        gdouble cushion = (gdouble)queued /
+            (gdouble)(AUDIO_OUT_RATE * AUDIO_OUT_CH * 2);
+        take_audio = p->read_audio_next || cushion < 0.5;
+    }
+    p->read_audio_next = !take_audio;
+
+    if (take_audio) {
+        *out_pkt = p->audio_packet;
+        *out_ctx = p->audio_fmt_ctx;
+        int ret = av_read_frame(p->audio_fmt_ctx, p->audio_packet);
+        if (ret == AVERROR_EXIT && (p->seek_pending || p->quit))
+            return AVERROR(EAGAIN);
+        if (ret < 0 && ret != AVERROR(EAGAIN))
+            p->audio_eof = TRUE;
+        return ret;
+    }
+
+    *out_pkt = p->packet;
+    *out_ctx = p->fmt_ctx;
+    int ret = av_read_frame(p->fmt_ctx, p->packet);
+    if (ret == AVERROR_EXIT && (p->seek_pending || p->quit))
+        return AVERROR(EAGAIN);
+    if (ret < 0 && ret != AVERROR(EAGAIN))
+        p->video_eof = TRUE;
+    return ret;
+}
+
+static int
+decode_thread_fn(void *user_data)
+{
+    FtPlayer *p = user_data;
+
+    while (!p->quit) {
+        if (p->seek_pending) {
+            do_seek(p);
+            continue;
+        }
+
+        if (p->state == FT_PLAYER_PAUSED) {
+            SDL_Delay(20);
+            continue;
+        }
+        if (p->state != FT_PLAYER_PLAYING) {
+            SDL_Delay(10);
+            continue;
+        }
+
+        /* Media is only torn down after this thread is joined, but never call
+         * av_read_frame() without an open input and packet. */
+        if (!p->fmt_ctx || !p->packet ||
+            (p->audio_fmt_ctx && !p->audio_packet)) {
+            SDL_Delay(10);
+            continue;
+        }
+
+        AVPacket *pkt = NULL;
+        AVFormatContext *pkt_ctx = NULL;
+        int ret = player_read_next(p, &pkt, &pkt_ctx);
+        if (ret == AVERROR(EAGAIN)) {
+            SDL_Delay(2);
+            continue;
+        }
+        if (ret < 0) {
+            if (!p->audio_fmt_ctx ||
+                (p->video_eof && p->audio_eof)) {
+                p->state = FT_PLAYER_ENDED;
+                p->external_clock = p->duration > 0
+                    ? p->duration : p->video_clock;
+                break;
+            }
+            /* One input hit EOF first; keep draining the other. */
+            SDL_Delay(5);
+            continue;
+        }
+
+        if (pkt_ctx == p->fmt_ctx &&
+            pkt->stream_index == p->video_stream_index &&
+            p->video_dec_ctx) {
+            decode_video_packet(p, pkt);
+        } else if (pkt_ctx == (p->audio_fmt_ctx ? p->audio_fmt_ctx
+                                                : p->fmt_ctx) &&
+                   pkt->stream_index == p->audio_stream_index &&
+                   p->audio_dec_ctx) {
+            decode_audio_packet(p, pkt_ctx, pkt);
+        }
+
+        av_packet_unref(pkt);
+    }
+
+    if (p->packet)
+        av_packet_unref(p->packet);
+    if (p->audio_packet)
+        av_packet_unref(p->audio_packet);
+    return 0;
+}
+
+gpointer
+ft_player_decode_thread(gpointer user_data)
+{
+    decode_thread_fn(user_data);
+    return NULL;
+}
+
+gboolean
+ft_player_start_decode(FtPlayer *p)
+{
+    if (!p || p->thread)
+        return p && p->thread != NULL;
+
+    /* Never spawn a demux thread before open_done() adopts the media. */
+    if (!p->fmt_ctx || !p->packet)
+        return FALSE;
+
+    p->quit = FALSE;
+    p->sync_start_us = g_get_monotonic_time();
+    p->sync_start_pts = p->external_clock > 0 ? p->external_clock : 0;
+
+    p->thread = SDL_CreateThread(decode_thread_fn, "focustube-decode", p);
+    if (!p->thread) {
+        g_warning("SDL_CreateThread failed: %s", SDL_GetError());
+        return FALSE;
+    }
+    return TRUE;
+}
