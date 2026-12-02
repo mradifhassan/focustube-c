@@ -1,9 +1,13 @@
-# FocusTube
+# Open Lecture
 
-FocusTube is a native desktop YouTube client written in C with GTK4. It is a
-ground-up rewrite of the original Electron/React UI using an event-driven,
-retained-widget architecture: no browser engine, no JavaScript runtime, and no
-webview.
+Open Lecture is a native desktop client for educational YouTube lectures,
+written in C with GTK4. It is a ground-up rewrite of the original Electron/React
+UI using an event-driven, retained-widget architecture: no browser engine, no
+JavaScript runtime, and no webview.
+
+<p align="center">
+  <img src="data/icons/hicolor/256x256/apps/openlecture.png" alt="Open Lecture" width="128">
+</p>
 
 ![Home feed](docs/screenshots/home.png)
 
@@ -23,20 +27,26 @@ webview.
 - **Saved-playlist ordering** — Bangla and local educational playlists come
   first; known English channels (Khan Academy, MIT OCW, Organic Chemistry
   Tutor) are kept last.
-- **Real playback** — FFmpeg demuxes/decodes the resolved streams and SDL2
+- **Real playback** — FFmpeg demuxes and decodes the resolved streams and SDL2
   provides the audio output; video frames are uploaded as `GdkTexture`s.
-- **Fast stream resolution** — yt-dlp results are cached in memory for four
-  hours, concurrent requests are coalesced, and the next playlist item is
-  pre-resolved in the background.
+- **Fast stream resolution** — yt-dlp results are cached in memory and on disk
+  for four hours, concurrent requests are coalesced, and the next playlist item
+  is pre-resolved in the background. The `mediaconnect` player client is tried
+  first, with the default, TV, and Android clients as fallbacks.
+- **Smooth playback** — video and audio inputs are probed in parallel with a
+  small FFmpeg probe window, then buffered with a 16 MB I/O buffer and a
+  three-second audio cushion. Frames use fast bilinear scaling to keep high
+  resolutions responsive on modest hardware.
 - **Smooth seeking** — dragging only previews the playhead, release performs a
-  single flushing seek, and an AVIO interrupt callback aborts stalled reads.
+  single flushing seek, and the playhead stays on the requested position until
+  the decode thread reaches it. An AVIO interrupt callback aborts stalled reads.
 - **Keyboard controls** — playback shortcuts are handled at the window level in
   the capture phase and never fire while typing in the search box.
 - **Playlist-aware queue** — Up Next follows the active playlist, repeat and
   shuffle are supported, and the queue is reused instead of rebuilt. The active
   row is automatically scrolled to the top of the sidebar.
-- **Persistent state** — settings, the last route, and the catalog cache live in
-  `~/.config/focustube/focustube.ini`.
+- **Persistent state** — settings and the catalog cache live in
+  `~/.config/openlecture/openlecture.ini`.
 
 ## Requirements
 
@@ -56,8 +66,10 @@ Build dependencies:
 
 Runtime dependency:
 
-- [`yt-dlp`](https://github.com/yt-dlp/yt-dlp) must be available on `PATH`
-  (or in `~/.local/bin`). It resolves the direct video/audio URLs.
+- A current [`yt-dlp`](https://github.com/yt-dlp/yt-dlp) release. It resolves
+  the direct video and audio URLs. Distribution packages are frequently months
+  out of date and stop working when YouTube changes its player; the
+  self-updating install in `~/.local/bin` is preferred.
 
 Install examples:
 
@@ -77,13 +89,36 @@ sudo dnf install gcc meson ninja-build gtk4-devel SDL2-devel \
 sudo pacman -S base-devel meson ninja gtk4 sdl2 cairo pango curl json-c ffmpeg
 ```
 
+Install a current yt-dlp without touching the system package:
+
+```bash
+curl -L https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp \
+  -o ~/.local/bin/yt-dlp
+chmod +x ~/.local/bin/yt-dlp
+~/.local/bin/yt-dlp -U
+```
+
 ## Build and run
 
 ```bash
 meson setup builddir --buildtype=release
 ninja -C builddir
-./builddir/focustube
+./builddir/openlecture
 ```
+
+To install the binary, desktop entry, and icons:
+
+```bash
+meson install -C builddir
+sudo update-desktop-database /usr/local/share/applications
+sudo gtk-update-icon-cache /usr/local/share/icons/hicolor
+```
+
+The desktop entry is what lets the panel and task switcher associate the
+running window with `openlecture.png`. When running straight from `builddir/`,
+the window itself uses the logo but some panels show a generic executable icon
+until the entry is installed. For a per-user install without `sudo`, configure
+Meson with `--prefix="$HOME/.local"`.
 
 ## Keyboard shortcuts
 
@@ -106,22 +141,66 @@ playlist, home, …) without interrupting playback.
 
 1. `api.c` runs `yt-dlp -j --no-playlist` on a background thread and parses the
    format ladder with json-c.
-2. A successful response is cached for four hours. A single entry covers every
-   quality rung, so changing quality does not spawn another extractor.
+2. A successful response is cached for four hours in memory and in
+   `~/.cache/openlecture/streams/`. A single entry covers every quality rung, so
+   changing quality or reopening the app does not spawn another extractor.
 3. The watch page passes the selected video/audio URLs to `player.c`, which
-   opens them with FFmpeg using a small probe/analyze window so playback starts
-   after 1–2 seconds of buffering.
-4. A decode thread scales frames to BGRA and paces them against the audible SDL2
-   clock. Seeking flushes stale packets and aborts a stalled network read via an
-   `AVIOInterruptCB`.
+   opens both inputs concurrently with FFmpeg using a small probe/analyze
+   window and a 16 MB I/O buffer.
+4. A decode thread scales frames to BGRA and paces them against the audible
+   SDL2 clock, keeping a three-second audio cushion for network and decode
+   jitter. Seeking flushes stale packets and aborts a stalled network read
+   through an `AVIOInterruptCB`; the UI keeps the playhead on the requested
+   target until the new position is decoded.
 5. For playlists, the next item's formats are resolved after playback starts, so
    pressing Next opens instantly.
+
+## Troubleshooting
+
+### “all Invidious instances failed”
+
+Open Lecture tries yt-dlp first. Public Invidious mirrors are only a fallback,
+and many of them are routinely rate-limited, blocked, or offline. When both
+paths fail the status message now includes the yt-dlp error as well.
+
+On a fresh machine this almost always means yt-dlp is missing or too old:
+
+```bash
+command -v yt-dlp && yt-dlp --version
+yt-dlp -v 'https://www.youtube.com/watch?v=dQw4w9WgXcQ'
+```
+
+If that prints “Sign in to confirm you’re not a bot”, YouTube is challenging the
+network or the specific video. Update yt-dlp first; the resolver then tries the
+`mediaconnect`, default, TV, and Android clients before giving up. Some videos
+will still expose only lower resolutions without cookies.
+
+Install or update yt-dlp as shown above, or point the app at a specific binary:
+
+```bash
+OPENLECTURE_YTDLP=/path/to/yt-dlp ./builddir/openlecture
+```
+
+If a stream resolves but playback stutters, check the connection speed and
+whether the log reports `VAAPI` or a software decode path. The resolver cache is
+safe to remove if a signed URL has expired early:
+
+```bash
+rm -rf ~/.cache/openlecture/streams
+```
+
+If yt-dlp itself works but the app reports a network error, check that the
+machine can reach `www.youtube.com` and that no firewall is intercepting TLS.
 
 ## Project layout
 
 ```
-focustube-c/
-├── meson.build              Build definition
+openlecture/
+├── meson.build              Build and install rules
+├── data/
+│   ├── openlecture.desktop  Desktop entry
+│   ├── openlecture-logo.png Source logo
+│   └── icons/hicolor/       Application icon at standard sizes
 ├── include/                 Public headers and widget/view interfaces
 │   ├── app.h                Application state and view routing
 │   ├── api.h                Async API, stream ladder, resolver cache
@@ -130,15 +209,17 @@ focustube-c/
 ├── src/
 │   ├── main.c               GtkApplication entry point
 │   ├── app.c                Shell, retained-view router, search state
-│   ├── api.c                libcurl workers, yt-dlp resolver, cache
-│   ├── player.c             Decode thread, A/V sync, seeking
+│   ├── api.c                libcurl workers, yt-dlp resolver, disk cache
+│   ├── player.c             Decode thread, A/V sync, seeking, buffering
 │   ├── catalog.c            Built-in catalog + related-video engine
+│   ├── catalog_data_gen.c   Generated catalog data
 │   ├── router.c             Deep-link route parsing and hash sync
 │   ├── storage.c            GKeyFile persistence
 │   └── ui/
 │       ├── widgets/         Video cards, seekbar, avatars, async thumbs
 │       └── views/           Home, watch, search, channel, playlist, library
 ├── docs/screenshots/        README screenshots
+├── gen_catalog.py           Catalog generator
 └── builddir/                Meson build directory (generated)
 ```
 
@@ -148,29 +229,34 @@ The binary includes two optional harnesses, both driven by environment
 variables:
 
 ```bash
-# Full UI smoke test: 179 checks over retained views, search restore,
+# Full UI smoke test: 183 checks over retained views, search restore,
 # seek semantics, fullscreen auto-hide, and keyboard shortcuts.
-FOCUSTUBE_SMOKE=1 FOCUSTUBE_CONTROLS_HIDE_MS=120 \
-  timeout 90 ./builddir/focustube
+GDK_BACKEND=x11 OPENLECTURE_SMOKE=1 OPENLECTURE_CONTROLS_HIDE_MS=120 \
+  timeout 90 ./builddir/openlecture
 
-# Live player test: 27 checks covering resolution, the memory cache,
+# Live player test: 27 checks covering resolution, the resolver cache,
 # playback, pause, seek, resume, keyboard shortcuts, and a 1080p -> 720p
 # quality switch.
-FOCUSTUBE_PLAYER_TEST=DWCUCsXoMQc \
-  timeout 240 ./builddir/focustube
+GDK_BACKEND=x11 OPENLECTURE_PLAYER_TEST=dQw4w9WgXcQ \
+  timeout 240 ./builddir/openlecture
 ```
+
+The player test needs a public video whose resolved formats include 720p. The
+UI harness expects the window to receive frames. On compositors that throttle
+fully occluded windows, run it with `GDK_BACKEND=x11` or keep the test window
+visible.
 
 Useful environment variables:
 
 | Variable | Effect |
 |----------|--------|
-| `FOCUSTUBE_YTDLP=<path>` | Use a specific yt-dlp binary |
-| `FOCUSTUBE_DISABLE_PREFETCH=1` | Disable background next-item resolution |
-| `FOCUSTUBE_CONTROLS_HIDE_MS=<ms>` | Auto-hide delay for fullscreen controls |
-| `FOCUSTUBE_SMOKE=1` | Run the scripted UI test and quit |
-| `FOCUSTUBE_PLAYER_TEST=<id>` | Run the live playback test and quit |
+| `OPENLECTURE_YTDLP=<path>` | Use a specific yt-dlp binary |
+| `OPENLECTURE_DISABLE_PREFETCH=1` | Disable background next-item resolution |
+| `OPENLECTURE_CONTROLS_HIDE_MS=<ms>` | Auto-hide delay for fullscreen controls |
+| `OPENLECTURE_SMOKE=1` | Run the scripted UI test and quit |
+| `OPENLECTURE_PLAYER_TEST=<id>` | Run the live playback test and quit |
 
-The resolver prefers `$FOCUSTUBE_YTDLP`, then `~/.local/bin/yt-dlp` (the
+The resolver prefers `$OPENLECTURE_YTDLP`, then `~/.local/bin/yt-dlp` (the
 self-updating install), then `yt-dlp`/`yt-dlp_linux`/`youtube-dl` on `PATH`.
 
 ## Formatting
@@ -185,4 +271,3 @@ find src include -name '*.[ch]' -print0 | xargs -0 clang-format -i
 ## License
 
 AGPL-3.0. See `meson.build` for the project metadata.
-# focustube-c

@@ -1,5 +1,5 @@
-#ifndef FOCUSTUBE_VIEW_HOME_H
-#define FOCUSTUBE_VIEW_HOME_H
+#ifndef OPENLECTURE_VIEW_HOME_H
+#define OPENLECTURE_VIEW_HOME_H
 
 #include <gtk/gtk.h>
 #include "app.h"
@@ -12,4 +12,4 @@ GtkWidget *ft_view_home_new(FtApp *app);
  * recreates the view. */
 void ft_view_home_update(GtkWidget *view, FtApp *app);
 
-#endif /* FOCUSTUBE_VIEW_HOME_H */
+#endif /* OPENLECTURE_VIEW_HOME_H */

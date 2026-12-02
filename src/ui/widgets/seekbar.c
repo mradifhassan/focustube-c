@@ -18,8 +18,7 @@ struct _FtSeekbar {
     gboolean hovering;
     gdouble hover_x;    /* 0..1 fraction */
 
-    /* Scrub state: seek on press and on release, never merely because the
-     * pointer leaves the widget (that used to restart playback). */
+    /* Press and motion preview locally; release commits the seek. */
     gboolean dragging;
     gdouble drag_fraction;
 };
@@ -187,8 +186,18 @@ ft_seekbar_leave(GtkEventControllerMotion *controller, gpointer user_data)
     (void)controller;
     FtSeekbar *bar = FT_SEEKBAR(user_data);
     bar->hovering = FALSE;
-    bar->dragging = FALSE;
+    /* Keep dragging: the click gesture retains the pointer sequence outside
+     * the widget, and release must still commit the seek. */
     g_signal_emit(bar, seekbar_signals[HOVER_CHANGED], 0, FALSE, 0.0, 0.0);
+    gtk_widget_queue_draw(GTK_WIDGET(bar));
+}
+
+static void
+ft_seekbar_cancel(GtkGesture *gesture, gpointer user_data)
+{
+    (void)gesture;
+    FtSeekbar *bar = FT_SEEKBAR(user_data);
+    bar->dragging = FALSE;
     gtk_widget_queue_draw(GTK_WIDGET(bar));
 }
 
@@ -205,6 +214,7 @@ ft_seekbar_new(void)
     gtk_widget_add_controller(GTK_WIDGET(bar), GTK_EVENT_CONTROLLER(click));
     g_signal_connect(click, "pressed", G_CALLBACK(ft_seekbar_press), bar);
     g_signal_connect(click, "released", G_CALLBACK(ft_seekbar_release), bar);
+    g_signal_connect(click, "cancel", G_CALLBACK(ft_seekbar_cancel), bar);
 
     GtkEventController *motion = gtk_event_controller_motion_new();
     gtk_widget_add_controller(GTK_WIDGET(bar), motion);

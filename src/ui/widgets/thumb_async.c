@@ -2,7 +2,7 @@
  * Off-thread thumbnail loader.  Disk I/O, HTTP and image decoding happen on a
  * GTask worker thread; the main thread only creates the request and applies
  * the finished texture.  Cache layout is
- * $XDG_CACHE_HOME/focustube/thumbs/<youtube-id>.jpg, keyed by the 11-character
+ * $XDG_CACHE_HOME/openlecture/thumbs/<youtube-id>.jpg, keyed by the 11-character
  * id extracted from the URL so a playlist card reuses its first video's entry.
  * The token stored on the picture makes stale results harmless.
  */
@@ -234,7 +234,7 @@ static gchar *
 thumb_cache_path(const gchar *video_id, const gchar *url)
 {
     gchar *key = thumb_cache_key(video_id, url);
-    gchar *dir = g_build_filename(g_get_user_cache_dir(), "focustube",
+    gchar *dir = g_build_filename(g_get_user_cache_dir(), "openlecture",
                                   "thumbs", NULL);
     gchar *file = g_strdup_printf("%s.jpg", key);
     gchar *path = g_build_filename(dir, file, NULL);
@@ -244,7 +244,6 @@ thumb_cache_path(const gchar *video_id, const gchar *url)
     return path;
 }
 
-/* Extracts the 11-character video id from a YouTube thumbnail URL. */
 static gchar *
 thumb_url_video_id(const gchar *url)
 {
@@ -374,7 +373,6 @@ thumb_decode_file(const gchar *path)
     GdkPixbuf *pixbuf = gdk_pixbuf_new_from_file_at_scale(
         path, THUMB_SOURCE_W, THUMB_SOURCE_H, TRUE, &error);
     if (!pixbuf) {
-        /* A corrupt cache entry must be refetched, not pinned. */
         g_clear_error(&error);
         g_unlink(path);
         return NULL;
@@ -406,14 +404,12 @@ thumb_job_worker(GTask *task, gpointer source, gpointer task_data,
     g_mkdir_with_parents(dir, 0700);
     g_free(dir);
 
-    /* Disk cache first; also works offline. */
     if (g_file_test(job->cache_path, G_FILE_TEST_EXISTS)) {
         job->pixbuf = thumb_decode_file(job->cache_path);
         if (job->pixbuf)
             goto done;
     }
 
-    /* Then network, trying each candidate in order. */
     if (job->urls && job->urls[0]) {
         ft_api_ensure_curl_init();
 
@@ -431,7 +427,7 @@ thumb_job_worker(GTask *task, gpointer source, gpointer task_data,
             curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, thumb_write_cb);
             curl_easy_setopt(curl, CURLOPT_WRITEDATA, buf);
             curl_easy_setopt(curl, CURLOPT_USERAGENT,
-                             "Mozilla/5.0 (X11; Linux x86_64) FocusTube/3.0");
+                             "Mozilla/5.0 (X11; Linux x86_64) OpenLecture/3.0");
 
             CURLcode rc = curl_easy_perform(curl);
             curl_easy_cleanup(curl);

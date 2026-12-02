@@ -1,5 +1,5 @@
-#ifndef FOCUSTUBE_VIEW_PLAYLIST_H
-#define FOCUSTUBE_VIEW_PLAYLIST_H
+#ifndef OPENLECTURE_VIEW_PLAYLIST_H
+#define OPENLECTURE_VIEW_PLAYLIST_H
 
 #include <gtk/gtk.h>
 #include "app.h"
@@ -8,4 +8,4 @@
 GtkWidget *ft_view_playlist_new(FtApp *app, FtPlaylist *playlist);
 void ft_view_playlist_update(GtkWidget *view, FtApp *app);
 
-#endif /* FOCUSTUBE_VIEW_PLAYLIST_H */
+#endif /* OPENLECTURE_VIEW_PLAYLIST_H */

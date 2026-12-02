@@ -1,5 +1,5 @@
-#ifndef FOCUSTUBE_PLAYER_H
-#define FOCUSTUBE_PLAYER_H
+#ifndef OPENLECTURE_PLAYER_H
+#define OPENLECTURE_PLAYER_H
 
 #include <glib.h>
 #include <SDL2/SDL.h>
@@ -142,4 +142,4 @@ FtPlayerState ft_player_get_state(FtPlayer *player);
 gpointer ft_player_decode_thread(gpointer user_data);
 gboolean ft_player_start_decode(FtPlayer *player);
 
-#endif /* FOCUSTUBE_PLAYER_H */
+#endif /* OPENLECTURE_PLAYER_H */

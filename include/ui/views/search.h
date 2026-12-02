@@ -1,5 +1,5 @@
-#ifndef FOCUSTUBE_VIEW_SEARCH_H
-#define FOCUSTUBE_VIEW_SEARCH_H
+#ifndef OPENLECTURE_VIEW_SEARCH_H
+#define OPENLECTURE_VIEW_SEARCH_H
 
 #include <gtk/gtk.h>
 #include "app.h"
@@ -10,4 +10,4 @@ typedef struct _SearchView SearchView;
 GtkWidget *ft_view_search_new(FtApp *app);
 void ft_view_search_update(GtkWidget *view, FtApp *app);
 
-#endif /* FOCUSTUBE_VIEW_SEARCH_H */
+#endif /* OPENLECTURE_VIEW_SEARCH_H */

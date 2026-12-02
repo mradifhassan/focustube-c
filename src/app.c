@@ -75,8 +75,8 @@ ft_app_init(FtApp *app)
     app->privacy_shield = TRUE;
 
     FtStorage storage;
-    const gchar *db_path = g_build_filename(g_get_user_config_dir(), "focustube",
-                                            "focustube.ini", NULL);
+    const gchar *db_path = g_build_filename(g_get_user_config_dir(), "openlecture",
+                                            "openlecture.ini", NULL);
     if (ft_storage_open(db_path, &storage)) {
         GList *channel_ids = NULL;
         ft_storage_load_channels(&storage, &channel_ids);
@@ -85,7 +85,6 @@ ft_app_init(FtApp *app)
     }
     g_free((gpointer)db_path);
 
-    /* Ownership of the built-in catalogs moves into app->data_cache. */
     GHashTable *builtin = ft_catalog_get_builtin_catalog();
     GHashTableIter iter;
     gpointer key, value;
@@ -163,7 +162,6 @@ widget_uses_pointer_cursor(GtkWidget *widget)
         GTK_IS_SWITCH(widget) ||
         GTK_IS_FLOW_BOX_CHILD(widget))
         return TRUE;
-
 
     static const gchar *classes[] = {
         "pill-btn", "nav-btn", "playlist-item",
@@ -253,7 +251,6 @@ restore_search_origin(FtApp *app)
         ft_router_sync_hash(app);
     }
 
-    /* Leave the search entry's focus behind so playback keys work. */
     if (target == FT_VIEW_WATCH)
         ft_view_watch_focus_player(app);
 }
@@ -277,7 +274,6 @@ execute_search_cb(gpointer user_data)
          * up; navigating then would kick a playing video back to Home. */
         if (!app->search_origin_valid && app->active_view != FT_VIEW_SEARCH)
             return G_SOURCE_REMOVE;
-
 
         restore_search_origin(app);
         return G_SOURCE_REMOVE;
@@ -560,7 +556,7 @@ ft_app_render(FtApp *app)
 
         GtkWidget *search = gtk_search_entry_new();
         gtk_search_entry_set_placeholder_text(GTK_SEARCH_ENTRY(search),
-                                              "Search FocusTube");
+                                              "Search Open Lecture");
         gtk_widget_set_size_request(search, 300, -1);
         /* GtkSearchEntry's own delay would stack on top of ours. */
         gtk_search_entry_set_search_delay(GTK_SEARCH_ENTRY(search), 0);
@@ -811,7 +807,6 @@ ft_app_get_all_cached_playlists(FtApp *app)
     return all;
 }
 
-/* Returns an owned copy, or NULL. */
 FtPlaylist *
 ft_app_find_playlist_for_video(FtApp *app, const gchar *video_id)
 {

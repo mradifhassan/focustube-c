@@ -1,5 +1,5 @@
-#ifndef FOCUSTUBE_VIEW_WATCH_H
-#define FOCUSTUBE_VIEW_WATCH_H
+#ifndef OPENLECTURE_VIEW_WATCH_H
+#define OPENLECTURE_VIEW_WATCH_H
 
 #include <gtk/gtk.h>
 #include "app.h"
@@ -24,4 +24,4 @@ void ft_view_watch_focus_player(FtApp *app);
  * observed deterministically in the smoke harness.  Not used by the app. */
 void ft_view_watch_debug_set_motion_enabled(gboolean enabled);
 
-#endif /* FOCUSTUBE_VIEW_WATCH_H */
+#endif /* OPENLECTURE_VIEW_WATCH_H */

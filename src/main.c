@@ -5,13 +5,33 @@
 
 FtApp *g_app = NULL;
 
+static void
+add_icon_search_paths(void)
+{
+    GtkIconTheme *theme =
+        gtk_icon_theme_get_for_display(gdk_display_get_default());
+    g_autofree gchar *exe = g_file_read_link("/proc/self/exe", NULL);
+    if (!theme || !exe)
+        return;
+
+    g_autofree gchar *bindir = g_path_get_dirname(exe);
+    const gchar *relative[] = {
+        "../data/icons",
+        "../share/icons",
+    };
+
+    for (guint i = 0; i < G_N_ELEMENTS(relative); i++) {
+        g_autofree gchar *path = g_build_filename(bindir, relative[i], NULL);
+        if (g_file_test(path, G_FILE_TEST_IS_DIR))
+            gtk_icon_theme_add_search_path(theme, path);
+    }
+}
+
 static gboolean
 on_command_line(GApplication *app, GApplicationCommandLine *cmdline,
                 gpointer user_data)
 {
     (void)cmdline; (void)user_data;
-    /* A second launch reaches the primary instance; on_activate is
-     * idempotent and just raises the existing window. */
     g_application_activate(app);
     return TRUE;
 }
@@ -29,12 +49,16 @@ on_activate(GtkApplication *app, gpointer user_data)
     g_app = g_new0(FtApp, 1);
     g_app->app = app;
 
+    add_icon_search_paths();
+    gtk_window_set_default_icon_name("openlecture");
     ft_app_init(g_app);
 
     GtkWidget *window = gtk_application_window_new(app);
     g_app->window = GTK_APPLICATION_WINDOW(window);
+    g_object_add_weak_pointer(G_OBJECT(window), (gpointer *)&g_app->window);
 
-    gtk_window_set_title(GTK_WINDOW(window), "FocusTube");
+    gtk_window_set_title(GTK_WINDOW(window), "Open Lecture");
+    gtk_window_set_icon_name(GTK_WINDOW(window), "openlecture");
     gtk_window_set_default_size(GTK_WINDOW(window), WINDOW_DEFAULT_WIDTH,
                                 WINDOW_DEFAULT_HEIGHT);
     gtk_window_set_resizable(GTK_WINDOW(window), TRUE);
@@ -51,6 +75,8 @@ on_shutdown(GApplication *app, gpointer user_data)
 {
     (void)app; (void)user_data;
     if (g_app) {
+        if (g_app->window)
+            gtk_window_destroy(GTK_WINDOW(g_app->window));
         ft_app_free(g_app);
         g_free(g_app);
         g_app = NULL;
@@ -62,7 +88,9 @@ main(int argc, char **argv)
 {
     g_autoptr(GtkApplication) app = NULL;
 
-    app = gtk_application_new(FOCUSTUBE_APP_ID, G_APPLICATION_DEFAULT_FLAGS);
+    g_set_prgname("openlecture");
+    g_set_application_name("Open Lecture");
+    app = gtk_application_new(OPENLECTURE_APP_ID, G_APPLICATION_DEFAULT_FLAGS);
     g_signal_connect(app, "command-line", G_CALLBACK(on_command_line), NULL);
     g_signal_connect(app, "activate", G_CALLBACK(on_activate), NULL);
     g_signal_connect(app, "shutdown", G_CALLBACK(on_shutdown), NULL);

@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 """
-Generate focustube-c/src/catalog.c catalog data from the original JS catalog files.
+Generate src/catalog_data_gen.c from the original JavaScript catalog files.
 
 Parses renderer/src/data/catalog-*.js and emits C struct initializers for:
   - subscribed channels (from channels.js)
   - built-in catalog (videos + playlists per channel)
 
 Usage:
-  python3 gen_catalog.py \
-    /home/radif/Desktop/New Folder/focus-tube-desktop/renderer/src/data \
-    /home/radif/Desktop/New Folder/focus-tube-desktop/focustube-c/src/catalog_data_gen.c
+  python3 gen_catalog.py [DATA_DIR] [OUTPUT]
+
+DATA_DIR defaults to ../open-lecture-desktop/renderer/src/data and OUTPUT
+defaults to src/catalog_data_gen.c beside this script.
 """
 
 import os
@@ -18,8 +19,11 @@ import sys
 import json
 
 
-DATA_DIR = sys.argv[1] if len(sys.argv) > 1 else "/home/radif/Desktop/New Folder/focus-tube-desktop/renderer/src/data"
-OUTPUT = sys.argv[2] if len(sys.argv) > 2 else "/home/radif/Desktop/New Folder/focus-tube-desktop/focustube-c/src/catalog_data_gen.c"
+ROOT = os.path.dirname(os.path.abspath(__file__))
+DATA_DIR = (sys.argv[1] if len(sys.argv) > 1
+            else os.path.join(ROOT, "..", "open-lecture-desktop", "renderer", "src", "data"))
+OUTPUT = (sys.argv[2] if len(sys.argv) > 2
+          else os.path.join(ROOT, "src", "catalog_data_gen.c"))
 
 
 def c_str(s):

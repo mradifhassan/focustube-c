@@ -1,5 +1,5 @@
-#ifndef FOCUSTUBE_CATALOG_H
-#define FOCUSTUBE_CATALOG_H
+#ifndef OPENLECTURE_CATALOG_H
+#define OPENLECTURE_CATALOG_H
 
 #include <glib.h>
 
@@ -78,4 +78,4 @@ void ft_catalog_free(FtCatalog *c);
 /* Subject classification from a video description. */
 const gchar *ft_classify_subject(const gchar *description);
 
-#endif /* FOCUSTUBE_CATALOG_H */
+#endif /* OPENLECTURE_CATALOG_H */

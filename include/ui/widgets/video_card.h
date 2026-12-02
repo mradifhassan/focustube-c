@@ -1,5 +1,5 @@
-#ifndef FOCUSTUBE_VIDEO_CARD_H
-#define FOCUSTUBE_VIDEO_CARD_H
+#ifndef OPENLECTURE_VIDEO_CARD_H
+#define OPENLECTURE_VIDEO_CARD_H
 
 #include <gtk/gtk.h>
 
@@ -31,4 +31,4 @@ FtVideo *ft_video_card_item_from_playlist(const FtPlaylist *playlist);
 /* Emitted with the video id when the card is clicked. */
 #define FT_VIDEO_CARD_SIGNAL_ACTIVATED "video-activated"
 
-#endif /* FOCUSTUBE_VIDEO_CARD_H */
+#endif /* OPENLECTURE_VIDEO_CARD_H */

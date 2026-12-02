@@ -1,10 +1,6 @@
 /*
- * Watch page: video surface, transport, title/channel/description, and a
- * sidebar holding either the playlist queue or related videos.
- *
- * The page is built once.  Changing video patches labels and reconciles the
- * sidebar through id-keyed widget pools.  Stream resolution and thumbnails are
- * asynchronous, so the main loop never blocks on network or disk I/O.
+ * Watch page: video surface, transport, metadata, and a playlist/related
+ * sidebar.  Widgets are retained and patched in place when the video changes.
  */
 
 #include <gtk/gtk.h>
@@ -71,11 +67,6 @@ typedef struct {
     gdouble resume_pos;        /* pending seek after a quality reload */
     gboolean resume_pause;     /* reload was requested while paused */
     gboolean switching;        /* a quality reload is in flight */
-
-    /* Holds the playhead at the seek target until the decode thread reaches
-     * it, or the 500 ms timer repaints the old position. */
-    gdouble seek_display_pos;
-    gint64 seek_display_until_us;
     gchar *prefetched_id;      /* last playlist video pre-resolved */
 
     gdouble last_volume;         /* restore level when un-muting */
@@ -139,7 +130,6 @@ static void update_quality_menu(WatchViewData *d);
 static void watch_quality_load(WatchViewData *d, const FtStreamQuality *q,
                                gboolean switching);
 
-/* Format seconds as m:ss (or h:mm:ss past an hour). */
 static gchar *
 format_time(gdouble seconds)
 {
@@ -224,8 +214,6 @@ watch_start_load(WatchViewData *d, FtVideo *v)
     d->resume_pos = -1;
     d->resume_pause = FALSE;
     d->switching = FALSE;
-    d->seek_display_pos = -1;
-    d->seek_display_until_us = 0;
     g_clear_pointer(&d->prefetched_id, g_free);
     update_quality_menu(d);
     update_quality_label(d);
@@ -237,12 +225,10 @@ watch_start_load(WatchViewData *d, FtVideo *v)
 
     watch_set_status(d, "Resolving stream…", TRUE);
 
-    /* The request context holds a reference until the callback fires. */
     ft_api_extract_stream_url(d->app, v->id, on_stream_extracted,
                               watch_req_new(d));
 }
 
-/* Only warms the resolver cache; the JSON is owned by the API layer. */
 static void
 on_prefetch_result(json_object *result, const gchar *error, gpointer user_data)
 {
@@ -259,7 +245,7 @@ watch_prefetch_next(WatchViewData *d)
     if (!d || d->dead || !d->app || !d->app->watch_video ||
         !d->app->selected_playlist || !d->app->selected_playlist->videos)
         return;
-    if (g_getenv("FOCUSTUBE_DISABLE_PREFETCH"))
+    if (g_getenv("OPENLECTURE_DISABLE_PREFETCH"))
         return;
 
     const gchar *current_id = d->app->watch_video->id;
@@ -361,7 +347,6 @@ on_player_ready(gboolean ok, const gchar *error_message, gpointer user_data)
     watch_req_free(req);
 }
 
-/* Main thread; the resolver has returned JSON. */
 static void
 on_stream_extracted(json_object *result, const gchar *error, gpointer user_data)
 {
@@ -433,7 +418,6 @@ watch_update_play_icon(WatchViewData *d)
                                  playing ? "media-playback-pause-symbolic"
                                          : "media-playback-start-symbolic");
 
-    /* Visible while paused or ended, hidden during playback. */
     if (d->center_play_btn) {
         gtk_button_set_icon_name(
             GTK_BUTTON(d->center_play_btn),
@@ -483,13 +467,6 @@ update_seekbar(gpointer user_data)
         ft_seekbar_set_duration(FT_SEEKBAR(d->seekbar), dur);
         ft_seekbar_set_buffered(FT_SEEKBAR(d->seekbar), dur);
     } else {
-        gint64 now = g_get_monotonic_time();
-        if (d->seek_display_pos >= 0 && now < d->seek_display_until_us) {
-            pos = d->seek_display_pos;
-        } else {
-            d->seek_display_pos = -1;
-            d->seek_display_until_us = 0;
-        }
         ft_seekbar_set_position(FT_SEEKBAR(d->seekbar), pos);
         ft_seekbar_set_duration(FT_SEEKBAR(d->seekbar), dur);
         ft_seekbar_set_buffered(FT_SEEKBAR(d->seekbar), dur);
@@ -543,7 +520,7 @@ ft_view_watch_debug_set_motion_enabled(gboolean enabled)
 static guint
 watch_controls_hide_ms(void)
 {
-    const gchar *env = g_getenv("FOCUSTUBE_CONTROLS_HIDE_MS");
+    const gchar *env = g_getenv("OPENLECTURE_CONTROLS_HIDE_MS");
     if (env && *env) {
         gint ms = atoi(env);
         if (ms >= 50 && ms <= 60000)
@@ -595,7 +572,6 @@ watch_controls_hide_cb(gpointer user_data)
     if (d->dead || d->controls_hovered || watch_popover_open(d))
         return G_SOURCE_REMOVE;
 
-    /* Paused playback keeps the controls on screen. */
     if (d->app && d->app->player &&
         ft_player_get_state(d->app->player) == FT_PLAYER_PAUSED)
         return G_SOURCE_REMOVE;
@@ -604,7 +580,6 @@ watch_controls_hide_cb(gpointer user_data)
         gtk_revealer_set_reveal_child(GTK_REVEALER(d->controls_revealer),
                                       FALSE);
 
-    /* The hover preview fades out with the bar. */
     if (d->seek_hover_pill)
         gtk_widget_set_visible(d->seek_hover_pill, FALSE);
 
@@ -634,8 +609,8 @@ watch_controls_show(WatchViewData *d, gboolean arm_timer)
     if (d->player_overlay)
         gtk_widget_set_cursor(d->player_overlay, NULL);
 
-    if (arm_timer && !d->controls_hovered && !watch_popover_open(d) &&
-        d->app && d->app->player &&
+    if (arm_timer && d->cinema && !d->controls_hovered &&
+        !watch_popover_open(d) && d->app && d->app->player &&
         ft_player_get_state(d->app->player) != FT_PLAYER_PAUSED)
         d->controls_hide_timer = g_timeout_add(watch_controls_hide_ms(),
                                                watch_controls_hide_cb, d);
@@ -673,11 +648,6 @@ on_controls_leave(GtkEventControllerMotion *controller, gpointer user_data)
     watch_controls_show(d, TRUE);
 }
 
-/*
- * Fullscreen (button, F11 or double-click): chrome and titlebar are hidden and
- * the player surface is fitted to the window; controls auto-hide when idle.
- */
-
 static gboolean
 watch_cinema_fit(gpointer user_data)
 {
@@ -695,7 +665,6 @@ watch_cinema_fit(gpointer user_data)
     gint window_w = gtk_widget_get_width(GTK_WIDGET(win));
     gint window_h = gtk_widget_get_height(GTK_WIDGET(win));
 
-    /* Controls float over the video; only the status line sits below it. */
     gint chrome = 0;
     if (d->status_label && gtk_widget_get_visible(d->status_label))
         chrome += gtk_widget_get_height(d->status_label) + 4;
@@ -761,7 +730,6 @@ watch_set_cinema(WatchViewData *d, gboolean full)
                 GTK_SCROLLED_WINDOW(d->main_scrolled),
                 GTK_POLICY_NEVER, GTK_POLICY_NEVER);
 
-        /* Show the controls and start the inactivity countdown. */
         watch_controls_show(d, TRUE);
 
         if (d->cinema_timer == 0)
@@ -799,7 +767,6 @@ watch_set_cinema(WatchViewData *d, gboolean full)
             gtk_aspect_frame_set_ratio(GTK_ASPECT_FRAME(d->aspect),
                                        16.0f / 9.0f);
 
-        /* Controls stay visible in the normal window. */
         d->controls_hovered = FALSE;
         watch_controls_show(d, FALSE);
     }
@@ -860,7 +827,6 @@ watch_toggle_play(WatchViewData *d)
     FtPlayerState st = ft_player_get_state(player);
     if (st == FT_PLAYER_PLAYING) {
         ft_player_pause(player);
-        /* Keep the controls on screen while paused. */
         watch_controls_show(d, FALSE);
     } else {
         if (st == FT_PLAYER_ENDED) {
@@ -931,9 +897,6 @@ on_volume_mute_clicked(GtkButton *btn, gpointer user_data)
     gtk_range_set_value(GTK_RANGE(d->volume_scale), target);
 }
 
-/* Touches only the player, never the view tree.  The playhead is held at the
- * requested time because the decode thread reports the old position until its
- * flushing seek completes. */
 static void
 on_seek_requested(FtSeekbar *bar, gdouble seconds, gpointer user_data)
 {
@@ -942,8 +905,6 @@ on_seek_requested(FtSeekbar *bar, gdouble seconds, gpointer user_data)
     if (d->dead || !d->app->player)
         return;
 
-    d->seek_display_pos = seconds;
-    d->seek_display_until_us = g_get_monotonic_time() + 900000;
     ft_player_seek(d->app->player, seconds);
     watch_set_time_label(d, seconds, ft_player_get_duration(d->app->player));
 }
@@ -980,7 +941,6 @@ watch_place_hover_pill(WatchViewData *d, gdouble x_pixels)
     if (overlay_w > 0 && x > overlay_w - pill_w - 6)
         x = MAX(6, overlay_w - pill_w - 6);
 
-    /* The bar's top edge in overlay coordinates gives the offset. */
     gint bottom_margin = 8;
     graphene_point_t bar_pt;
     if (gtk_widget_compute_point(d->controls_bar, overlay,
@@ -1011,7 +971,6 @@ on_seek_hover_changed(FtSeekbar *bar, gboolean visible, gdouble seconds,
     gtk_label_set_text(GTK_LABEL(d->seek_hover_pill), txt);
     g_free(txt);
 
-    /* A hidden widget measures as 0; show first, then place. */
     gtk_widget_set_visible(d->seek_hover_pill, TRUE);
     watch_place_hover_pill(d, x_pixels);
 }
@@ -1028,7 +987,6 @@ on_back_clicked(GtkButton *btn, gpointer user_data)
     ft_router_go_back(d->app);
 }
 
-/* Patches two labels directly; no view update or rebuild. */
 static void
 on_desc_toggle(GtkGestureClick *gesture, gint n_press, gdouble x, gdouble y,
                gpointer user_data)
@@ -1045,7 +1003,6 @@ on_desc_toggle(GtkGestureClick *gesture, gint n_press, gdouble x, gdouble y,
                        d->description_expanded ? "Show less" : "…more");
 }
 
-/* Opens another video in this page, patching the retained widgets. */
 static void
 watch_open_video(WatchViewData *d, const gchar *video_id)
 {
@@ -1076,7 +1033,6 @@ watch_open_video(WatchViewData *d, const gchar *video_id)
     ft_app_set_watch_video(app, ft_video_copy(found));
     g_list_free_full(all, (GDestroyNotify)ft_video_free);
 
-    /* Same view type: patch in place. */
     ft_app_refresh(app);
     ft_router_sync_hash(app);
 }
@@ -1464,7 +1420,7 @@ queue_scroll_active_tick(GtkWidget *widget, GdkFrameClock *clock,
         !d->app->selected_playlist || !d->app->watch_video)
         return G_SOURCE_REMOVE;
 
-    if (++d->queue_scroll_attempts > 180)
+    if (++d->queue_scroll_attempts > 600)
         return G_SOURCE_REMOVE;
 
     guint idx = queue_index_of(d->app, d->app->watch_video->id);
@@ -1478,14 +1434,6 @@ queue_scroll_active_tick(GtkWidget *widget, GdkFrameClock *clock,
     if (!adj)
         return G_SOURCE_REMOVE;
 
-    /* Before layout the active row is 4 px tall and the adjustment reports
-     * upper == page == 0, so setting the value would clamp to zero. */
-    graphene_rect_t bounds;
-    if (!gtk_widget_compute_bounds(GTK_WIDGET(row), d->queue_list, &bounds))
-        return G_SOURCE_CONTINUE;
-    if (bounds.size.height < 16.0f)
-        return G_SOURCE_CONTINUE;
-
     gdouble upper = gtk_adjustment_get_upper(adj);
     gdouble page = gtk_adjustment_get_page_size(adj);
     if (upper <= 0.0)
@@ -1494,10 +1442,30 @@ queue_scroll_active_tick(GtkWidget *widget, GdkFrameClock *clock,
     if (max <= 0.0)
         return G_SOURCE_REMOVE;
 
-    gdouble target = CLAMP(bounds.origin.y, 0.0, max);
-    gtk_adjustment_set_value(adj, target);
+    gdouble target = -1;
+    graphene_rect_t bounds;
+    if (gtk_widget_compute_bounds(GTK_WIDGET(row), d->queue_list, &bounds) &&
+        bounds.size.height >= 16.0f)
+        target = bounds.origin.y;
 
-    /* Layout may clamp the value during this frame; confirm it stuck. */
+    /* The active row can be outside the allocated viewport.  All queue rows
+     * share one height, so derive the position from the first visible row. */
+    if (target < 0) {
+        GtkListBoxRow *first = gtk_list_box_get_row_at_index(
+            GTK_LIST_BOX(d->queue_list), 0);
+        graphene_rect_t first_bounds;
+        if (first &&
+            gtk_widget_compute_bounds(GTK_WIDGET(first), d->queue_list,
+                                      &first_bounds) &&
+            first_bounds.size.height >= 16.0f)
+            target = first_bounds.origin.y +
+                     (gdouble)idx * first_bounds.size.height;
+    }
+    if (target < 0)
+        return G_SOURCE_CONTINUE;
+
+    target = CLAMP(target, 0.0, max);
+    gtk_adjustment_set_value(adj, target);
     if (fabs(gtk_adjustment_get_value(adj) - target) < 1.0)
         return G_SOURCE_REMOVE;
     return G_SOURCE_CONTINUE;
@@ -1617,7 +1585,6 @@ watch_build_sidebar(WatchViewData *d)
     gtk_widget_set_size_request(d->sidebar, 360, -1);
     gtk_widget_add_css_class(d->sidebar, "ft-sidebar");
 
-    /* Playlist queue. */
     d->queue_panel = sidebar_panel_new("Queue", &d->queue_title, &d->queue_sub);
     d->queue_list = sidebar_list_new();
     ft_card_pool_sync(d->queue_list, d->queue_pool, NULL);
@@ -1632,7 +1599,6 @@ watch_build_sidebar(WatchViewData *d)
     gtk_box_append(GTK_BOX(d->queue_panel), q_scrolled);
     gtk_box_append(GTK_BOX(d->sidebar), d->queue_panel);
 
-    /* Up next. */
     d->related_panel = sidebar_panel_new("Up next", NULL, NULL);
     d->related_grid = sidebar_list_new();
     gtk_widget_set_vexpand(d->related_grid, TRUE);
@@ -1761,7 +1727,6 @@ update_quality_label(WatchViewData *d)
     g_free(text);
 }
 
-/* Patches the quality rows after a resolver response or a switch. */
 static void
 update_quality_menu(WatchViewData *d)
 {
@@ -1881,8 +1846,6 @@ on_control_popover_visible(GObject *object, GParamSpec *pspec,
     else
         watch_controls_show(d, TRUE);
 }
-
-/* Shortcuts */
 
 static void
 watch_adjust_volume(WatchViewData *d, gdouble delta)
@@ -2076,7 +2039,6 @@ ft_view_watch_handle_key(FtApp *app, guint keyval)
     }
 }
 
-/* Moves focus from the header entry to the video surface. */
 void
 ft_view_watch_focus_player(FtApp *app)
 {
@@ -2153,7 +2115,7 @@ watch_apply(WatchViewData *d)
 
     const gchar *desc = v && v->description
         ? v->description
-        : "Watch the full video stream in the FocusTube player.";
+        : "Watch the full video stream in the Open Lecture player.";
     gtk_label_set_text(GTK_LABEL(d->desc_label), desc);
     gtk_label_set_lines(GTK_LABEL(d->desc_label),
                         d->description_expanded ? -1 : 2);
@@ -2173,7 +2135,6 @@ watch_apply(WatchViewData *d)
     d->last_data_rev = app->data_revision;
 }
 
-/* Destroy notify: stop playback and release the data. */
 static void
 watch_view_destroy(gpointer user_data)
 {
@@ -2240,7 +2201,6 @@ ft_view_watch_new(FtApp *app)
     d->related_pool = ft_card_pool_new(related_row_create, related_row_update,
                                        video_key, d, NULL);
 
-    /* Left column. */
     GtkWidget *main_area = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     d->main_area = main_area;
     gtk_widget_set_hexpand(main_area, TRUE);
@@ -2284,7 +2244,6 @@ ft_view_watch_new(FtApp *app)
     gtk_widget_add_css_class(d->avatar_label, "ft-avatar");
     gtk_box_append(GTK_BOX(channel_row), d->avatar_label);
 
-    /* Channel name only, vertically centred beside the avatar. */
     d->channel_label = gtk_label_new(
         v && !ft_channel_name_is_placeholder(v->channel_name)
             ? v->channel_name : "YouTube Channel");
@@ -2294,8 +2253,6 @@ ft_view_watch_new(FtApp *app)
     gtk_label_set_xalign(GTK_LABEL(d->channel_label), 0);
     gtk_box_append(GTK_BOX(channel_row), d->channel_label);
 
-
-    /* 16:9 player surface; the transport floats over its bottom edge. */
     GtkWidget *overlay = gtk_overlay_new();
     d->player_overlay = overlay;
     gtk_widget_set_hexpand(overlay, TRUE);
@@ -2317,7 +2274,6 @@ ft_view_watch_new(FtApp *app)
     gtk_aspect_frame_set_child(GTK_ASPECT_FRAME(aspect), d->picture);
     gtk_overlay_set_child(GTK_OVERLAY(overlay), aspect);
 
-    /* Large centre play button, hidden while playing. */
     d->center_play_btn =
         gtk_button_new_from_icon_name("media-playback-start-symbolic");
     gtk_widget_add_css_class(d->center_play_btn, "ft-center-play");
@@ -2338,7 +2294,6 @@ ft_view_watch_new(FtApp *app)
     gtk_widget_set_tooltip_text(d->picture,
                                 "Double-click for fullscreen");
 
-    /* Floating control bar, pinned to the video bottom. */
     GtkWidget *revealer = gtk_revealer_new();
     d->controls_revealer = revealer;
     gtk_revealer_set_transition_type(GTK_REVEALER(revealer),
@@ -2351,7 +2306,6 @@ ft_view_watch_new(FtApp *app)
     GtkWidget *controls = gtk_box_new(GTK_ORIENTATION_VERTICAL, 2);
     d->controls_bar = controls;
     gtk_widget_add_css_class(controls, "ft-controls-bar");
-    /* Edge-to-edge inside the rounded surface; CSS padding spaces it. */
 
     d->seekbar = ft_seekbar_new();
     g_signal_connect(d->seekbar, "seek-requested",
@@ -2381,7 +2335,6 @@ ft_view_watch_new(FtApp *app)
     gtk_widget_set_hexpand(spacer, TRUE);
     gtk_box_append(GTK_BOX(transport), spacer);
 
-    /* The icon toggles mute; the slider sets the player gain. */
     d->volume_btn = gtk_button_new();
     gtk_widget_add_css_class(d->volume_btn, "flat");
     d->volume_icon = gtk_image_new_from_icon_name("audio-volume-high-symbolic");
@@ -2502,7 +2455,6 @@ ft_view_watch_new(FtApp *app)
     gtk_revealer_set_child(GTK_REVEALER(revealer), controls);
     gtk_overlay_add_overlay(GTK_OVERLAY(overlay), revealer);
 
-    /* Timestamp pill above the bar, so the 40 px seekbar cannot clip it. */
     d->seek_hover_pill = gtk_label_new("");
     gtk_widget_add_css_class(d->seek_hover_pill, "ft-seek-hover-pill");
     gtk_widget_set_halign(d->seek_hover_pill, GTK_ALIGN_START);
@@ -2527,7 +2479,6 @@ ft_view_watch_new(FtApp *app)
 
     gtk_box_append(GTK_BOX(main_area), overlay);
 
-    /* Loading / error line under the video. */
     d->status_label = gtk_label_new("Loading video…");
     gtk_widget_set_halign(d->status_label, GTK_ALIGN_START);
     gtk_label_set_xalign(GTK_LABEL(d->status_label), 0);
@@ -2536,7 +2487,6 @@ ft_view_watch_new(FtApp *app)
     gtk_label_set_wrap(GTK_LABEL(d->status_label), TRUE);
     gtk_box_append(GTK_BOX(main_area), d->status_label);
 
-    /* Player, title, channel row, then description. */
     gtk_box_append(GTK_BOX(main_area), d->title_label);
     gtk_box_append(GTK_BOX(main_area), d->channel_row);
 
@@ -2548,7 +2498,7 @@ ft_view_watch_new(FtApp *app)
 
     d->desc_label = gtk_label_new(
         v && v->description ? v->description
-                            : "Watch the full video stream in the FocusTube player.");
+                            : "Watch the full video stream in the Open Lecture player.");
     gtk_widget_set_halign(d->desc_label, GTK_ALIGN_START);
     gtk_label_set_xalign(GTK_LABEL(d->desc_label), 0);
     gtk_label_set_wrap(GTK_LABEL(d->desc_label), TRUE);
@@ -2579,9 +2529,7 @@ ft_view_watch_new(FtApp *app)
 
     watch_build_sidebar(d);
 
-    /* Fluid video column plus a fixed 360 px sidebar.  A GtkPaned let the
-     * sidebar grow to almost half the window; a size-requested, non-expanding
-     * right child stays fixed at any width. */
+    /* Fluid video column plus a fixed 360 px sidebar. */
     GtkWidget *split = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
     gtk_widget_set_hexpand(split, TRUE);
     gtk_widget_set_vexpand(split, TRUE);
@@ -2595,7 +2543,6 @@ ft_view_watch_new(FtApp *app)
 
     watch_install_shortcuts(d);
 
-    /* Starts async stream resolution and fills the sidebar. */
     watch_apply(d);
 
     return box;

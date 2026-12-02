@@ -1,4 +1,4 @@
-# FocusTube C style: GLib/GTK conventions with Allman braces.
+# Open Lecture C style: GLib/GTK conventions with Allman braces.
 # Apply with: clang-format -i src/**/*.c include/**/*.h
 BasedOnStyle: LLVM
 Language: Cpp

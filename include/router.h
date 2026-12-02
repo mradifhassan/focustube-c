@@ -1,5 +1,5 @@
-#ifndef FOCUSTUBE_ROUTER_H
-#define FOCUSTUBE_ROUTER_H
+#ifndef OPENLECTURE_ROUTER_H
+#define OPENLECTURE_ROUTER_H
 
 #include <glib.h>
 #include <gtk/gtk.h>
@@ -47,4 +47,4 @@ void ft_router_go_back(FtApp *app);
 gchar *ft_router_slugify(const gchar *str);
 FtChannel *ft_router_resolve_channel(FtApp *app, const gchar *key);
 
-#endif /* FOCUSTUBE_ROUTER_H */
+#endif /* OPENLECTURE_ROUTER_H */

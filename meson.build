@@ -1,5 +1,5 @@
-# meson.build — FocusTube pure C rewrite (GTK4 + SDL2 + Cairo + Pango + libcurl + json-c + sqlite3)
-project('focustube-c', 'c',
+# Open Lecture — native GTK4 desktop client for educational YouTube lectures.
+project('openlecture', 'c',
   version: '3.0.0',
   license: 'AGPL-3.0',
   default_options: [
@@ -59,9 +59,10 @@ sources = [
 ]
 
 # ---------------------------------------------------------------- executable
-executable('focustube',
+executable('openlecture',
   sources,
   include_directories: inc_dirs,
+  install: true,
   dependencies: [
     gtk4_dep, sdl2_dep, cairo_dep, pango_dep, pangocairo_dep,
     curl_dep, jsonc_dep, glib_dep, gobject_dep,
@@ -69,4 +70,10 @@ executable('focustube',
 )
 
 # ---------------------------------------------------------------- install
-install_subdir('data', install_dir: join_paths(get_option('datadir'), 'focustube'))
+install_data('data/openlecture.desktop',
+  install_dir: join_paths(get_option('datadir'), 'applications'),
+)
+install_subdir('data/icons/hicolor',
+  install_dir: join_paths(get_option('datadir'), 'icons'),
+  exclude_files: 'index.theme',
+)

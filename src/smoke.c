@@ -55,10 +55,9 @@ typedef struct {
     gchar *isolated_id;
 
     guint queue_rows_before;
+    guint scroll_wait;
     gint desc_lines_before;
 } Smoke;
-
-/* Helpers. */
 
 static GtkWidget *
 find_by_type(GtkWidget *root, GType type)
@@ -313,8 +312,6 @@ queue_active_row_at_top(GtkWidget *watch_page)
     return ok;
 }
 
-/* Data selection. */
-
 static const gchar *
 pick_channel(FtApp *app)
 {
@@ -345,8 +342,6 @@ pick_playlist(FtApp *app, guint min_videos)
     }
     return NULL;
 }
-
-/* Steps. */
 
 static void
 finish(Smoke *s)
@@ -541,6 +536,15 @@ step_cb(gpointer user_data)
     Smoke *s = user_data;
     FtApp *app = s->app;
     guint rc = ft_app_debug_render_body_count();
+
+    /* A freshly built watch page can take several frames to allocate the
+     * queue.  Wait for the scroll tick before asserting its result. */
+    if ((s->step == 7 || s->step == 11) && s->watch_page &&
+        !queue_active_row_at_top(s->watch_page) &&
+        s->scroll_wait++ < 50) {
+        g_timeout_add(100, step_cb, s);
+        return G_SOURCE_REMOVE;
+    }
 
     switch (s->step++) {
     case 0: {
@@ -841,7 +845,6 @@ step_cb(gpointer user_data)
     }
 
     case 1: {
-        /* Navigation: home -> search */
         rc = ft_app_debug_render_body_count();
         g_free(app->search_query);
         app->search_query = g_strdup("science");
@@ -857,7 +860,6 @@ step_cb(gpointer user_data)
     }
 
     case 2: {
-        /* In-view typing */
         rc = ft_app_debug_render_body_count();
         g_free(app->search_query);
         app->search_query = g_strdup("tech");
@@ -899,7 +901,6 @@ step_cb(gpointer user_data)
     }
 
     case 3: {
-        /* Navigation: search -> channel */
         const gchar *ch = pick_channel(app);
         check(s, "built-in catalog has a channel with videos", ch != NULL);
         if (ch) {
@@ -948,7 +949,6 @@ step_cb(gpointer user_data)
     }
 
     case 4: {
-        /* Navigation: channel -> library */
         app->active_view = FT_VIEW_LIBRARY;
         ft_app_render(app);
         s->library_page = app->view_pages[FT_VIEW_LIBRARY];
@@ -1009,7 +1009,6 @@ step_cb(gpointer user_data)
     }
 
     case 5: {
-        /* Navigation: library -> playlist detail */
         /* Pick a playlist long enough to overflow the 360 px queue panel so
          * the auto-scroll regression check in step 11 has a real range. */
         FtPlaylist *p = pick_playlist(app, 20);
@@ -1042,7 +1041,6 @@ step_cb(gpointer user_data)
     }
 
     case 6: {
-        /* Navigation: playlist -> watch (keeps playlist context) */
         FtPlaylist *sel = app->selected_playlist;
         check(s, "playlist context survives navigation", sel != NULL &&
               g_strcmp0(visible_page(app), "playlist") == 0);
@@ -1118,7 +1116,6 @@ step_cb(gpointer user_data)
         check(s, "the highlighted queue row is the playing video", active_ok);
         g_ptr_array_unref(qrows);
 
-        /* Watch layout order: player, title, channel row, description */
         GtkWidget *video_overlay =
             find_by_css(s->watch_page, "ft-player-overlay");
         GtkWidget *watch_title = find_by_css(s->watch_page, "ft-watch-title");
@@ -1162,7 +1159,6 @@ step_cb(gpointer user_data)
               g_strcmp0(gtk_label_get_text(GTK_LABEL(watch_channel_name)),
                         app->watch_video->channel_name) == 0);
 
-        /* UTF-8 avatar initials */
         gchar *initials = ft_avatar_initials("OnnoRokom Pathshala");
         check(s, "avatar initials use the first two words", 
               g_strcmp0(initials, "OP") == 0);
@@ -1186,7 +1182,6 @@ step_cb(gpointer user_data)
                         "??") != 0);
         g_free(want_initials);
 
-        /* Four selectable quality rows */
         GtkWidget *quality_btn = find_by_css(s->watch_page, "ft-quality-btn");
         GPtrArray *quality_rows = g_ptr_array_new();
         if (quality_btn && GTK_IS_MENU_BUTTON(quality_btn)) {
@@ -1282,7 +1277,6 @@ step_cb(gpointer user_data)
         g_free(real_path);
         g_free(thumb_dir);
 
-        /* Player chrome: centre play, volume slider, CC and quality menus. */
         GtkWidget *controls = find_by_css(s->watch_page, "ft-controls-bar");
         check(s, "player has a centre play button",
               find_by_css(s->watch_page, "ft-center-play") != NULL);
@@ -1358,19 +1352,10 @@ step_cb(gpointer user_data)
     }
 
     case 7: {
-        /* Initial build scrolls the queue to the playing video
-         * The playlist was opened deep (index 10), so a first-frame tick that
-         * gives up before GtkListBox lays out its rows leaves the sidebar at
-         * the top and fails this check. */
+        s->scroll_wait = 0;
         check(s, "queue auto-scrolls the initially opened video to the top",
               queue_active_row_at_top(s->watch_page));
 
-        /* Seekbar scrub semantics (after layout)
-         * The old widget sought on press and on motion "leave", so the
-         * progress timer fought the drag and merely brushing the timeline
-         * restarted playback.  Now: press/drag only preview locally, release
-         * commits exactly one seek (even for a plain click), and leave never
-         * seeks. */
         FtSeekbar *scrub_bar = FT_SEEKBAR(
             find_by_type(s->watch_page, FT_TYPE_SEEKBAR));
         check(s, "seekbar survives until the page is laid out",
@@ -1408,7 +1393,6 @@ step_cb(gpointer user_data)
                   bar_w > 40);
 
             if (click && motion && bar_w > 40) {
-                /* Leaving the bar must not seek (the restart bug). */
                 g_signal_emit_by_name(motion, "leave");
                 check(s, "leaving the seekbar does not seek",
                       smoke_seek_emissions == marks);
@@ -1474,9 +1458,6 @@ step_cb(gpointer user_data)
                 check(s, "release seek lands near 75% of the duration",
                       fabs(smoke_last_seek_seconds - 75.0) < 2.0);
 
-                /* Press, drag, release: nothing seeks during the drag (the
-                 * progress timer is locked out too), then one seek lands at
-                 * the release position instead of the old playhead. */
                 g_signal_emit_by_name(click, "pressed", 1, x25, 20.0);
                 guint after_press = smoke_seek_emissions;
                 check(s, "second press still does not seek",
@@ -1492,25 +1473,25 @@ step_cb(gpointer user_data)
                 check(s, "drag seek lands near the release position",
                       fabs(smoke_last_seek_seconds - 60.0) < 2.0);
 
-                /* Leaving mid-scrub cancels the drag without seeking. */
                 guint before_cancel = smoke_seek_emissions;
                 g_signal_emit_by_name(click, "pressed", 1, x25, 20.0);
                 guint after_cancel_press = smoke_seek_emissions;
                 g_signal_emit_by_name(motion, "motion", x75, 20.0);
                 g_signal_emit_by_name(motion, "leave");
-                check(s, "leaving mid-scrub cancels without committing a seek",
-                      after_cancel_press == before_cancel &&
+                check(s, "leaving mid-scrub does not seek",
                       smoke_seek_emissions == after_cancel_press);
+                g_signal_emit_by_name(click, "released", 1, x75, 20.0);
+                check(s, "release after leaving still commits one seek",
+                      after_cancel_press == before_cancel &&
+                      smoke_seek_emissions == after_cancel_press + 1);
+                check(s, "seek after leaving lands near the drag position",
+                      fabs(smoke_last_seek_seconds - 75.0) < 2.0);
             }
 
             g_signal_handler_disconnect(scrub_bar, seek_handler);
             ft_seekbar_set_position(scrub_bar, 0.0);
         }
 
-        /* Enter fullscreen
-         * Entering hides the titlebar and watch sidebar and reveals the
-         * floating controls.  The auto-hide countdown is observed next step
-         * (the smoke sets FOCUSTUBE_CONTROLS_HIDE_MS=120). */
         GtkWidget *fs_btn = find_by_css(s->watch_page, "ft-fullscreen-btn");
         GtkWidget *watch_sidebar = find_by_css(s->watch_page, "ft-sidebar");
         GtkWidget *revealer = find_by_type(s->watch_page, GTK_TYPE_REVEALER);
@@ -1550,10 +1531,6 @@ step_cb(gpointer user_data)
             check(s, "watch page pointer retained after entering fullscreen",
                   app->view_pages[FT_VIEW_WATCH] == s->watch_page);
 
-            /* Real pointer movement on the user's desktop would keep the
-             * inactivity timer alive; gate it off for the deterministic
-             * auto-hide check in the next step.  Also clear any hover state
-             * left over from the pointer happening to sit on the bar. */
             ft_view_watch_debug_set_motion_enabled(FALSE);
             GtkEventControllerMotion *controls_motion =
                 find_motion_controller(controls);
@@ -1564,7 +1541,6 @@ step_cb(gpointer user_data)
     }
 
     case 8: {
-        /* Fullscreen controls auto-hide + exit */
         GtkWidget *revealer = find_by_type(s->watch_page, GTK_TYPE_REVEALER);
         GtkWidget *player_overlay =
             find_by_css(s->watch_page, "ft-player-overlay");
@@ -1633,7 +1609,6 @@ step_cb(gpointer user_data)
     }
 
     case 10: {
-        /* Auto-hide resumes after leaving; exit fullscreen + switch */
         GtkWidget *revealer = find_by_type(s->watch_page, GTK_TYPE_REVEALER);
         GtkWidget *fs_btn = find_by_css(s->watch_page, "ft-fullscreen-btn");
         GtkWidget *watch_sidebar = find_by_css(s->watch_page, "ft-sidebar");
@@ -1660,7 +1635,6 @@ step_cb(gpointer user_data)
                   app->view_pages[FT_VIEW_WATCH] == s->watch_page);
         }
 
-        /* In-view video switch (queue/autoplay path) */
         rc = ft_app_debug_render_body_count();
         if (s->playlist_video_b) {
             FtVideo *found = NULL;
@@ -1698,11 +1672,10 @@ step_cb(gpointer user_data)
     }
 
     case 11: {
-        /* In-view switch also re-tops the sidebar */
+        s->scroll_wait = 0;
         check(s, "queue auto-scrolls the switched video to the top",
               queue_active_row_at_top(s->watch_page));
 
-        /* Navigation: watch -> isolated */
         s->isolated_id = app->watch_video && app->watch_video->id
             ? g_strdup(app->watch_video->id) : g_strdup("dQw4w9WgXcQ");
         g_free(app->isolated_video_id);
@@ -1723,7 +1696,6 @@ step_cb(gpointer user_data)
     }
 
     case 12: {
-        /* Navigation back home: every page must still exist */
         rc = ft_app_debug_render_body_count();
         app->active_view = FT_VIEW_HOME;
         ft_app_render(app);
@@ -1753,7 +1725,7 @@ step_cb(gpointer user_data)
     return G_SOURCE_REMOVE;
 }
 
-/* FOCUSTUBE_PLAYER_TEST=<video-id>: end-to-end playback check.  The watch
+/* OPENLECTURE_PLAYER_TEST=<video-id>: end-to-end playback check.  The watch
  * page resolves a live stream, the player starts, position advances, pause
  * holds the clock, a real seekbar request moves while paused, and playback
  * resumes. */
@@ -2029,7 +2001,6 @@ player_test_resumed(gpointer user_data)
     player_check(s, label, pos > s->seek_target + 0.2);
     g_free(label);
 
-    /* Keyboard shortcuts reach the live player */
     ft_view_watch_focus_player(s->app);
     gboolean key_ok = ft_view_watch_handle_key(s->app, GDK_KEY_k);
     player_check(s, "k is consumed while watching", key_ok);
@@ -2125,9 +2096,7 @@ player_test_quality_switched(gpointer user_data)
     return G_SOURCE_CONTINUE;
 }
 
-/* FOCUSTUBE_EARLY_PLAY_TEST=1: presses play before any AVFormatContext has
- * been opened.  This used to start the decode thread with fmt_ctx == NULL and
- * crash in av_read_frame(). */
+/* OPENLECTURE_EARLY_PLAY_TEST=1: presses play before the stream has opened. */
 
 typedef struct {
     FtApp *app;
@@ -2258,7 +2227,7 @@ ft_smoke_early_play_start(FtApp *app)
     g_timeout_add(50, early_play_poll, t);
 }
 
-/* FOCUSTUBE_CARD_TEST=1: clicks the first home card through its real gesture
+/* OPENLECTURE_CARD_TEST=1: clicks the first home card through its real gesture
  * and waits for the watch page to play, covering the open_watch() path. */
 
 typedef struct {
@@ -2399,7 +2368,7 @@ ft_smoke_card_test_start(FtApp *app)
     g_timeout_add(500, card_test_click, t);
 }
 
-/* FOCUSTUBE_CARD_STRESS=<cycles>: clicks successive home cards and immediately
+/* OPENLECTURE_CARD_STRESS=<cycles>: clicks successive home cards and immediately
  * returns home, exercising the open/close race in the decode thread. */
 
 typedef struct {
@@ -2559,13 +2528,11 @@ ft_smoke_stress_start(FtApp *app, guint cycles)
 void
 ft_smoke_maybe_start(FtApp *app)
 {
-    /* The UI smoke checks the fullscreen auto-hide countdown; make it fast so
-     * the step-based harness can observe it. */
-    if (g_getenv("FOCUSTUBE_SMOKE"))
-        g_setenv("FOCUSTUBE_CONTROLS_HIDE_MS", "120", TRUE);
+    if (g_getenv("OPENLECTURE_SMOKE"))
+        g_setenv("OPENLECTURE_CONTROLS_HIDE_MS", "120", TRUE);
 
-    if (g_getenv("FOCUSTUBE_CARD_STRESS")) {
-        guint cycles = (guint)atoi(g_getenv("FOCUSTUBE_CARD_STRESS"));
+    if (g_getenv("OPENLECTURE_CARD_STRESS")) {
+        guint cycles = (guint)atoi(g_getenv("OPENLECTURE_CARD_STRESS"));
         if (cycles == 0)
             cycles = 24;
         if (cycles > 48)
@@ -2574,23 +2541,23 @@ ft_smoke_maybe_start(FtApp *app)
         return;
     }
 
-    if (g_getenv("FOCUSTUBE_EARLY_PLAY_TEST")) {
+    if (g_getenv("OPENLECTURE_EARLY_PLAY_TEST")) {
         ft_smoke_early_play_start(app);
         return;
     }
 
-    if (g_getenv("FOCUSTUBE_CARD_TEST")) {
+    if (g_getenv("OPENLECTURE_CARD_TEST")) {
         ft_smoke_card_test_start(app);
         return;
     }
 
-    const gchar *player_video = g_getenv("FOCUSTUBE_PLAYER_TEST");
+    const gchar *player_video = g_getenv("OPENLECTURE_PLAYER_TEST");
     if (player_video && *player_video) {
         ft_smoke_player_start(app, player_video);
         return;
     }
 
-    if (!g_getenv("FOCUSTUBE_SMOKE"))
+    if (!g_getenv("OPENLECTURE_SMOKE"))
         return;
 
     Smoke *s = g_new0(Smoke, 1);

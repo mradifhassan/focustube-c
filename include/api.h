@@ -1,5 +1,5 @@
-#ifndef FOCUSTUBE_API_H
-#define FOCUSTUBE_API_H
+#ifndef OPENLECTURE_API_H
+#define OPENLECTURE_API_H
 
 #include <glib.h>
 #include <curl/curl.h>
@@ -28,7 +28,7 @@ void ft_api_get_json(const gchar *url, FtApiCallback callback, gpointer user_dat
                      GCancellable *cancellable);
 
 /* Races multiple Invidious instances in parallel; the first success wins and
- * the others are cancelled.  path is e.g. "/api/v1/channels/<id>/videos". */
+ * later responses are ignored.  path is e.g. "/api/v1/channels/<id>/videos". */
 void ft_api_race_instances(const gchar *path, FtApiCallback callback,
                            gpointer user_data, GCancellable *cancellable);
 
@@ -94,4 +94,4 @@ const FtStreamQuality *ft_stream_quality_set_default(
 
 void ft_api_shutdown(void);
 
-#endif /* FOCUSTUBE_API_H */
+#endif /* OPENLECTURE_API_H */

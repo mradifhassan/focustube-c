@@ -328,7 +328,7 @@ ft_view_isolated_new(FtApp *app, const gchar *video_id)
     gtk_widget_set_opacity(tag, 0.6);
     gtk_box_append(GTK_BOX(header), tag);
 
-    GtkWidget *back = gtk_button_new_with_label("Back to FocusTube");
+    GtkWidget *back = gtk_button_new_with_label("Back to Open Lecture");
     gtk_box_append(GTK_BOX(header), back);
     g_signal_connect(back, "clicked", G_CALLBACK(on_isolated_back_clicked), d);
 

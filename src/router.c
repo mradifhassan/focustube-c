@@ -347,10 +347,9 @@ void
 ft_router_sync_hash(FtApp *app)
 {
     gchar *hash = ft_router_build_route_hash(app);
-    /* There is no location bar, so the route is persisted as a setting and
-     * restored on the next launch. */
+    /* There is no location bar, so the route is persisted as a setting. */
     FtStorage storage;
-    const gchar *db_path = g_build_filename(g_get_user_config_dir(), "focustube", "focustube.ini", NULL);
+    const gchar *db_path = g_build_filename(g_get_user_config_dir(), "openlecture", "openlecture.ini", NULL);
     if (ft_storage_open(db_path, &storage)) {
         ft_storage_save_setting(&storage, "last_route", hash);
         ft_storage_close(&storage);

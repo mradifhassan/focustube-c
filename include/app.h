@@ -1,5 +1,5 @@
-#ifndef FOCUSTUBE_APP_H
-#define FOCUSTUBE_APP_H
+#ifndef OPENLECTURE_APP_H
+#define OPENLECTURE_APP_H
 
 #include <gtk/gtk.h>
 #include <glib.h>
@@ -102,7 +102,7 @@ void ft_app_render_body(FtApp *app);
 void ft_app_refresh(FtApp *app);
 void ft_app_scroll_main_to_top(FtApp *app, gboolean instant);
 
-/* Diagnostics for the FOCUSTUBE_SMOKE harness. */
+/* Diagnostics for the OPENLECTURE_SMOKE harness. */
 void ft_app_debug_render_body_count_inc(void);
 guint ft_app_debug_render_body_count(void);
 
@@ -142,4 +142,4 @@ void ft_app_free(FtApp *app);
 
 extern FtApp *g_app;
 
-#endif /* FOCUSTUBE_APP_H */
+#endif /* OPENLECTURE_APP_H */

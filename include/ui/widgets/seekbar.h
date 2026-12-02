@@ -1,5 +1,5 @@
-#ifndef FOCUSTUBE_SEEKBAR_H
-#define FOCUSTUBE_SEEKBAR_H
+#ifndef OPENLECTURE_SEEKBAR_H
+#define OPENLECTURE_SEEKBAR_H
 
 #include <gtk/gtk.h>
 #include <cairo.h>
@@ -34,4 +34,4 @@ gboolean ft_seekbar_get_dragging(FtSeekbar *bar);
 /* (gboolean visible, gdouble seconds, gdouble x_pixels) */
 #define FT_SEEKBAR_SIGNAL_HOVER_CHANGED "hover-changed"
 
-#endif /* FOCUSTUBE_SEEKBAR_H */
+#endif /* OPENLECTURE_SEEKBAR_H */

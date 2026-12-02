@@ -124,7 +124,6 @@ pool_entry_new(FtCardPool *pool, GtkWidget *container, const gchar *id,
     e->inner = pool->create(id, item, pool->user_data);
 
     if (container_is_listbox(container)) {
-        /* Explicit wrapper so the pool can reorder and remove the row. */
         e->outer = gtk_list_box_row_new();
         gtk_list_box_row_set_child(GTK_LIST_BOX_ROW(e->outer), e->inner);
     } else {
@@ -172,7 +171,6 @@ ft_card_pool_sync(GtkWidget *container, FtCardPool *pool, GList *items)
     }
     order = g_list_reverse(order);
 
-    /* Detach widgets whose item disappeared, keeping them for reuse. */
     GHashTableIter iter;
     gpointer hkey, hvalue;
     g_hash_table_iter_init(&iter, pool->entries);
@@ -184,7 +182,6 @@ ft_card_pool_sync(GtkWidget *container, FtCardPool *pool, GList *items)
         }
     }
 
-    /* Reorder with the minimum number of remove/insert operations. */
     guint i = 0;
     for (GList *l = order; l; l = l->next, i++) {
         PoolEntry *e = l->data;
@@ -231,7 +228,6 @@ video_pool_update(GtkWidget *widget, const gchar *id, gpointer item,
     FtVideo *next = item;
     FtVideo *cur = ft_video_card_get_video(FT_VIDEO_CARD(widget));
 
-    /* Avoid re-downloading the thumbnail when nothing visible changed. */
     if (cur &&
         g_strcmp0(cur->title, next->title) == 0 &&
         g_strcmp0(cur->channel_name, next->channel_name) == 0 &&

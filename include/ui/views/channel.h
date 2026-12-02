@@ -1,5 +1,5 @@
-#ifndef FOCUSTUBE_VIEW_CHANNEL_H
-#define FOCUSTUBE_VIEW_CHANNEL_H
+#ifndef OPENLECTURE_VIEW_CHANNEL_H
+#define OPENLECTURE_VIEW_CHANNEL_H
 
 #include <gtk/gtk.h>
 #include "app.h"
@@ -8,4 +8,4 @@
 GtkWidget *ft_view_channel_new(FtApp *app, FtChannel *channel);
 void ft_view_channel_update(GtkWidget *view, FtApp *app);
 
-#endif /* FOCUSTUBE_VIEW_CHANNEL_H */
+#endif /* OPENLECTURE_VIEW_CHANNEL_H */

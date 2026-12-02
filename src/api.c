@@ -1,12 +1,12 @@
 /*
- * Asynchronous HTTP (libcurl on GTask worker threads) and JSON parsing
- * (json-c).  Stream resolution is two-tier: yt-dlp first, then the public
- * Invidious instances.  Results are always delivered on the main thread.
+ * Async HTTP via libcurl and JSON parsing via json-c.  Stream resolution tries
+ * yt-dlp first, then public Invidious instances; callbacks run on the main loop.
  */
 
 #include <string.h>
 #include <unistd.h>
 
+#include <glib/gstdio.h>
 #include <gio-unix-2.0/gio/gunixinputstream.h>
 
 #include "api.h"
@@ -71,7 +71,6 @@ ft_api_request_free(FtApiRequest *req)
     g_free(req);
 }
 
-/* The request lives in task_data, owned by the GTask. */
 static void
 ft_api_worker(GTask *task, gpointer source_object, gpointer task_data,
               GCancellable *cancellable)
@@ -92,7 +91,7 @@ ft_api_worker(GTask *task, gpointer source_object, gpointer task_data,
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, ba);
     curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, API_FETCH_TIMEOUT_MS);
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS, API_CONNECT_TIMEOUT_MS);
-    curl_easy_setopt(curl, CURLOPT_USERAGENT, "FocusTube/3.0");
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "OpenLecture/3.0");
     curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "");
     curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
@@ -209,6 +208,7 @@ typedef struct {
     GCancellable *cancellable;
     gint remaining;
     gboolean done;
+    gchar *last_error;
     GMutex mutex;
 } FtRaceContext;
 
@@ -217,6 +217,7 @@ ft_race_context_free(FtRaceContext *rc)
 {
     if (!rc) return;
     g_free(rc->path);
+    g_free(rc->last_error);
     if (rc->cancellable) g_object_unref(rc->cancellable);
     g_mutex_clear(&rc->mutex);
     g_free(rc);
@@ -242,14 +243,23 @@ ft_race_instance_cb(json_object *result, const gchar *error, gpointer user_data)
             deliver_fail = TRUE;
         }
     }
+    if (error && *error) {
+        g_free(rc->last_error);
+        rc->last_error = g_strdup(error);
+    }
     free_now = rc->remaining <= 0;
     g_mutex_unlock(&rc->mutex);
 
-    /* Delivery happens on the main thread after the lock is released. */
     if (deliver_ok && rc->callback)
         rc->callback(result, NULL, rc->user_data);
-    else if (deliver_fail && rc->callback)
-        rc->callback(NULL, "all Invidious instances failed", rc->user_data);
+    else if (deliver_fail && rc->callback) {
+        gchar *message = rc->last_error
+            ? g_strdup_printf("all Invidious instances failed (%s)",
+                              rc->last_error)
+            : g_strdup("all Invidious instances failed");
+        rc->callback(NULL, message, rc->user_data);
+        g_free(message);
+    }
 
     if (free_now)
         ft_race_context_free(rc);
@@ -371,7 +381,6 @@ on_channel_videos(json_object *result, const gchar *error, gpointer user_data)
 
     ft_app_bump_revision(app);
 
-    /* Includes the first load for a channel. */
     if (app->active_view == FT_VIEW_CHANNEL &&
         g_strcmp0(app->selected_channel_id, channel_id) == 0)
         ft_app_refresh(app);
@@ -458,7 +467,6 @@ ft_api_fetch_video_meta(FtApp *app, const gchar *video_id)
     g_free(path);
 }
 
-/* The embeddability result is only logged; the player is the real signal. */
 static void
 on_embeddable(json_object *result, const gchar *error, gpointer user_data)
 {
@@ -506,13 +514,13 @@ ft_ytdlp_invoke_callback(gpointer user_data)
     return G_SOURCE_REMOVE;
 }
 
-/* Honours $FOCUSTUBE_YTDLP, then ~/.local/bin (where users run yt-dlp -U),
+/* Honours $OPENLECTURE_YTDLP, then ~/.local/bin (where users run yt-dlp -U),
  * then PATH.  Distro packages are often too old to resolve YouTube formats, so
  * the user-local copy must win over /usr/bin/yt-dlp. */
 static gchar *
 resolve_ytdlp_program(void)
 {
-    const gchar *env = g_getenv("FOCUSTUBE_YTDLP");
+    const gchar *env = g_getenv("OPENLECTURE_YTDLP");
     if (env && *env)
         return g_strdup(env);
 
@@ -553,9 +561,10 @@ ytdlp_spawn_sync(const gchar *program, const gchar *url,
     g_ptr_array_add(argv, (gpointer)"--socket-timeout");
     g_ptr_array_add(argv, (gpointer)"10");
     g_ptr_array_add(argv, (gpointer)"--retries");
-    g_ptr_array_add(argv, (gpointer)"3");
+    g_ptr_array_add(argv, (gpointer)"1");
     g_ptr_array_add(argv, (gpointer)"--extractor-retries");
-    g_ptr_array_add(argv, (gpointer)"2");
+    g_ptr_array_add(argv, (gpointer)"1");
+    g_ptr_array_add(argv, (gpointer)"--no-check-formats");
     if (extractor_args) {
         g_ptr_array_add(argv, (gpointer)"--extractor-args");
         g_ptr_array_add(argv, (gpointer)extractor_args);
@@ -587,7 +596,7 @@ ft_ytdlp_worker(GTask *task, gpointer source_object, gpointer task_data,
     gchar *program = resolve_ytdlp_program();
 
     if (!program) {
-        error = g_strdup("yt-dlp not found (install it or set FOCUSTUBE_YTDLP)");
+        error = g_strdup("yt-dlp not found (install it or set OPENLECTURE_YTDLP)");
         goto done;
     }
 
@@ -596,10 +605,12 @@ ft_ytdlp_worker(GTask *task, gpointer source_object, gpointer task_data,
     gint wait_status = 0;
     GError *spawn_err = NULL;
 
-    /* The default client set is tried first; the android and web clients stay
-     * as fallbacks for when the default is throttled or rejected. */
+    /* mediaconnect is consistently faster and is less likely to trigger the
+     * web bot check.  The default, TV, and Android clients remain fallbacks. */
     static const gchar *const extractor_args[] = {
+        "youtube:player_client=mediaconnect",
         NULL,
+        "youtube:player_client=tv_embedded",
         "youtube:player_client=android,web",
         "youtube:player_client=android",
     };
@@ -645,7 +656,6 @@ done:
     g_free(stdout_str);
     g_free(stderr_str);
 
-    /* Marshal to the main thread; req is freed by the GTask. */
     typedef struct {
         FtApiCallback cb;
         json_object *result;
@@ -773,6 +783,97 @@ stream_cache_lookup_locked(const gchar *video_id)
     return entry->result;
 }
 
+/* A video id is part of a cache path, so accept only the YouTube alphabet. */
+static gboolean
+stream_id_is_safe(const gchar *video_id)
+{
+    if (!video_id || strlen(video_id) != 11)
+        return FALSE;
+    for (const gchar *p = video_id; *p; p++) {
+        if (!g_ascii_isalnum(*p) && *p != '-' && *p != '_')
+            return FALSE;
+    }
+    return TRUE;
+}
+
+static gchar *
+stream_disk_cache_path(const gchar *video_id)
+{
+    if (!stream_id_is_safe(video_id))
+        return NULL;
+    gchar *name = g_strconcat(video_id, ".json", NULL);
+    gchar *path = g_build_filename(g_get_user_cache_dir(), "openlecture",
+                                   "streams", name, NULL);
+    g_free(name);
+    return path;
+}
+
+/* Keeps the resolved ladder across launches; the signed URLs are valid for
+ * roughly six hours, so the four-hour memory TTL is also used here. */
+static json_object *
+stream_disk_cache_load(const gchar *video_id)
+{
+    gchar *path = stream_disk_cache_path(video_id);
+    if (!path)
+        return NULL;
+
+    GStatBuf st;
+    if (g_stat(path, &st) != 0) {
+        g_free(path);
+        return NULL;
+    }
+
+    gint64 age = g_get_real_time() -
+                 (gint64)st.st_mtime * G_USEC_PER_SEC;
+    if (age < 0 || age > FT_STREAM_CACHE_TTL_US) {
+        g_unlink(path);
+        g_free(path);
+        return NULL;
+    }
+
+    gchar *text = NULL;
+    gsize len = 0;
+    if (!g_file_get_contents(path, &text, &len, NULL)) {
+        g_free(path);
+        return NULL;
+    }
+
+    json_tokener *tok = json_tokener_new();
+    json_object *result = json_tokener_parse_ex(tok, text, (int)len);
+    json_tokener_free(tok);
+    g_free(text);
+
+    if (!result || !json_object_is_type(result, json_type_object)) {
+        if (result)
+            json_object_put(result);
+        g_unlink(path);
+        g_free(path);
+        return NULL;
+    }
+    g_free(path);
+    return result;
+}
+
+static void
+stream_disk_cache_store(const gchar *video_id, json_object *result)
+{
+    if (!result)
+        return;
+    gchar *path = stream_disk_cache_path(video_id);
+    if (!path)
+        return;
+
+    gchar *dir = g_path_get_dirname(path);
+    if (g_mkdir_with_parents(dir, 0700) == 0) {
+        const gchar *text = json_object_to_json_string_ext(
+            result, JSON_C_TO_STRING_PLAIN);
+        if (text)
+            g_file_set_contents(path, text, -1, NULL);
+    }
+    g_free(dir);
+    g_free(path);
+}
+
 static StreamDelivery *
 stream_delivery_new(json_object *owned_result, const gchar *error)
 {
@@ -820,6 +921,9 @@ stream_resolve_finish(const gchar *video_id, json_object *result,
 {
     GPtrArray *waiters = NULL;
 
+    if (result)
+        stream_disk_cache_store(video_id, result);
+
     g_mutex_lock(&g_stream_mutex);
     ensure_stream_tables_locked();
 
@@ -860,6 +964,17 @@ on_stream_resolve_finished(json_object *result, const gchar *error,
     g_free(video_id);
 }
 
+/* Caller holds g_stream_mutex.  The callback runs from an idle so cache hits
+ * have the same asynchronous contract as network results. */
+static void
+stream_deliver_locked(json_object *result, FtApiCallback callback,
+                      gpointer user_data)
+{
+    StreamDelivery *delivery = stream_delivery_new(json_object_get(result), NULL);
+    stream_delivery_add(delivery, callback, user_data);
+    g_idle_add(stream_delivery_idle, delivery);
+}
+
 gboolean
 ft_api_stream_cache_has(const gchar *video_id)
 {
@@ -878,7 +993,6 @@ ft_api_stream_cache_size(void)
 {
     g_mutex_lock(&g_stream_mutex);
     ensure_stream_tables_locked();
-    /* Drop expired entries while reporting the size. */
     GHashTableIter iter;
     gpointer key, value;
     gint64 now = g_get_monotonic_time();
@@ -910,9 +1024,34 @@ ft_api_stream_cache_clear(void)
 typedef struct {
     FtApp *app;
     gchar *video_id;
+    gchar *ytdlp_error;
     FtApiCallback final_cb;
     gpointer final_user_data;
 } FallbackCtx;
+
+static void
+fallback_ctx_free(FallbackCtx *c)
+{
+    if (!c) return;
+    g_free(c->video_id);
+    g_free(c->ytdlp_error);
+    g_free(c);
+}
+
+static gchar *
+stream_error_message(const gchar *ytdlp_error, const gchar *invidious_error)
+{
+    const gchar *advice =
+        "Update yt-dlp with 'yt-dlp -U' and check your network.";
+    if (ytdlp_error && strstr(ytdlp_error, "not found"))
+        advice = "Install yt-dlp and set OPENLECTURE_YTDLP if it is not on PATH.";
+
+    return g_strdup_printf("Could not resolve this video. yt-dlp: %s. "
+                           "Invidious: %s. %s",
+                           ytdlp_error ? ytdlp_error : "unknown error",
+                           invidious_error ? invidious_error : "unknown error",
+                           advice);
+}
 
 static void
 on_inv_result_or_fallback(json_object *result, const gchar *error, gpointer ud)
@@ -920,13 +1059,13 @@ on_inv_result_or_fallback(json_object *result, const gchar *error, gpointer ud)
     FallbackCtx *c = ud;
     if (result && !error) {
         if (c->final_cb) c->final_cb(result, NULL, c->final_user_data);
-    } else {
-        if (c->final_cb)
-            c->final_cb(NULL, error ? error : "stream resolution failed",
-                        c->final_user_data);
+    } else if (c->final_cb) {
+        gchar *message = stream_error_message(c->ytdlp_error, error);
+        g_warning("stream resolution failed: %s", message);
+        c->final_cb(NULL, message, c->final_user_data);
+        g_free(message);
     }
-    g_clear_pointer(&c->video_id, g_free);
-    g_free(c);
+    fallback_ctx_free(c);
 }
 
 static void
@@ -936,13 +1075,13 @@ on_ytdlp_result_or_fallback(json_object *result, const gchar *error, gpointer ud
 
     if (result && !error) {
         if (c->final_cb) c->final_cb(result, NULL, c->final_user_data);
-        g_clear_pointer(&c->video_id, g_free);
-        g_free(c);
+        fallback_ctx_free(c);
         return;
     }
 
-    g_warning("yt-dlp extraction failed (%s), trying Invidious",
-              error ? error : "unknown");
+    g_free(c->ytdlp_error);
+    c->ytdlp_error = g_strdup(error ? error : "unknown error");
+    g_warning("yt-dlp extraction failed (%s), trying Invidious", c->ytdlp_error);
 
     gchar *inv_path = g_strdup_printf("/api/v1/videos/%s", c->video_id);
     ft_api_race_instances(inv_path, on_inv_result_or_fallback, c, NULL);
@@ -966,19 +1105,69 @@ ft_api_extract_stream_url(FtApp *app, const gchar *video_id,
     g_mutex_lock(&g_stream_mutex);
     ensure_stream_tables_locked();
 
-    /* Deliver a cache hit from an idle so the callback is always async. */
     json_object *cached = stream_cache_lookup_locked(video_id);
     if (cached) {
-        StreamDelivery *delivery =
-            stream_delivery_new(json_object_get(cached), NULL);
-        stream_delivery_add(delivery, callback, user_data);
+        stream_deliver_locked(cached, callback, user_data);
         g_mutex_unlock(&g_stream_mutex);
-        g_idle_add(stream_delivery_idle, delivery);
         return;
     }
 
-    /* A prefetch is already running: join it. */
     StreamPending *pending = g_hash_table_lookup(g_stream_pending, video_id);
+    if (pending) {
+        StreamWaiter *waiter = g_new0(StreamWaiter, 1);
+        waiter->callback = callback;
+        waiter->user_data = user_data;
+        g_ptr_array_add(pending->waiters, waiter);
+        g_mutex_unlock(&g_stream_mutex);
+        return;
+    }
+    g_mutex_unlock(&g_stream_mutex);
+
+    json_object *disk = stream_disk_cache_load(video_id);
+    if (disk) {
+        g_mutex_lock(&g_stream_mutex);
+        ensure_stream_tables_locked();
+
+        cached = stream_cache_lookup_locked(video_id);
+        if (cached) {
+            json_object_put(disk);
+            stream_deliver_locked(cached, callback, user_data);
+            g_mutex_unlock(&g_stream_mutex);
+            return;
+        }
+
+        pending = g_hash_table_lookup(g_stream_pending, video_id);
+        if (pending) {
+            json_object_put(disk);
+            StreamWaiter *waiter = g_new0(StreamWaiter, 1);
+            waiter->callback = callback;
+            waiter->user_data = user_data;
+            g_ptr_array_add(pending->waiters, waiter);
+            g_mutex_unlock(&g_stream_mutex);
+            return;
+        }
+
+        StreamCacheEntry *entry = g_new0(StreamCacheEntry, 1);
+        entry->result = disk;
+        entry->stored_us = g_get_monotonic_time();
+        g_hash_table_replace(g_stream_cache, g_strdup(video_id), entry);
+
+        stream_deliver_locked(disk, callback, user_data);
+        g_mutex_unlock(&g_stream_mutex);
+        return;
+    }
+
+    g_mutex_lock(&g_stream_mutex);
+    ensure_stream_tables_locked();
+
+    cached = stream_cache_lookup_locked(video_id);
+    if (cached) {
+        stream_deliver_locked(cached, callback, user_data);
+        g_mutex_unlock(&g_stream_mutex);
+        return;
+    }
+
+    pending = g_hash_table_lookup(g_stream_pending, video_id);
     if (pending) {
         StreamWaiter *waiter = g_new0(StreamWaiter, 1);
         waiter->callback = callback;
@@ -1129,7 +1318,6 @@ json_int_member(json_object *obj, const gchar *key, gint fallback)
     return json_object_get_int(v);
 }
 
-/* Map a stream height onto the 1080/720/480/360 menu ladder. */
 static gint
 quality_slot_for_height(gint height)
 {

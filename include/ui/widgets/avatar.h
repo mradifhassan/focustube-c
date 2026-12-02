@@ -1,5 +1,5 @@
-#ifndef FOCUSTUBE_UI_WIDGETS_AVATAR_H
-#define FOCUSTUBE_UI_WIDGETS_AVATAR_H
+#ifndef OPENLECTURE_UI_WIDGETS_AVATAR_H
+#define OPENLECTURE_UI_WIDGETS_AVATAR_H
 
 #include <gtk/gtk.h>
 
@@ -15,4 +15,4 @@ guint ft_avatar_color_index(const gchar *name);
 void ft_avatar_apply(GtkWidget *label, const gchar *name,
                      const gchar *initials_hint);
 
-#endif /* FOCUSTUBE_UI_WIDGETS_AVATAR_H */
+#endif /* OPENLECTURE_UI_WIDGETS_AVATAR_H */

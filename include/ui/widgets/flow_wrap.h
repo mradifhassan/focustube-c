@@ -1,5 +1,5 @@
-#ifndef FOCUSTUBE_FLOW_WRAP_H
-#define FOCUSTUBE_FLOW_WRAP_H
+#ifndef OPENLECTURE_FLOW_WRAP_H
+#define OPENLECTURE_FLOW_WRAP_H
 
 #include <gtk/gtk.h>
 

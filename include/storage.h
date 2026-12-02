@@ -1,5 +1,5 @@
-#ifndef FOCUSTUBE_STORAGE_H
-#define FOCUSTUBE_STORAGE_H
+#ifndef OPENLECTURE_STORAGE_H
+#define OPENLECTURE_STORAGE_H
 
 #include <glib.h>
 
@@ -39,4 +39,4 @@ GList *ft_storage_load_playlists(FtStorage *storage);
 gboolean ft_storage_load_last_route(FtStorage *storage, gchar **out_route);
 gboolean ft_storage_save_last_route(FtStorage *storage, const gchar *route);
 
-#endif /* FOCUSTUBE_STORAGE_H */
+#endif /* OPENLECTURE_STORAGE_H */

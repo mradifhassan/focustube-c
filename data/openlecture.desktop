@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Open Lecture
+GenericName=Video Player
+Comment=Watch educational YouTube lectures
+Exec=openlecture
+Icon=openlecture
+Terminal=false
+Categories=AudioVideo;Player;
+Keywords=lecture;video;youtube;education;
+StartupNotify=true
+StartupWMClass=openlecture

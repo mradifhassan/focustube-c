@@ -1,6 +1,6 @@
 /*
  * Persistence via a GKeyFile (INI-style) in the user config directory.  JSON
- * strings are stored inside key file groups, so one focustube.ini holds
+ * strings are stored inside key file groups, so one openlecture.ini holds
  * settings, subscribed channels, the catalog cache, history and playlists.
  */
 

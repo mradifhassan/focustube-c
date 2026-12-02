@@ -1,5 +1,5 @@
-#ifndef FOCUSTUBE_ICON_RENDER_H
-#define FOCUSTUBE_ICON_RENDER_H
+#ifndef OPENLECTURE_ICON_RENDER_H
+#define OPENLECTURE_ICON_RENDER_H
 
 #include <gtk/gtk.h>
 #include <cairo.h>
@@ -34,4 +34,4 @@ GdkTexture *ft_icon_render_texture(FtIconName name, gint size, const gchar *hex_
 void ft_icon_render_cairo(cairo_t *cr, FtIconName name, gdouble x, gdouble y,
                           gdouble size, const gdouble *rgba);
 
-#endif /* FOCUSTUBE_ICON_RENDER_H */
+#endif /* OPENLECTURE_ICON_RENDER_H */

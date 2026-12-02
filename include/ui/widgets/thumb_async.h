@@ -1,5 +1,5 @@
-#ifndef FOCUSTUBE_THUMB_ASYNC_H
-#define FOCUSTUBE_THUMB_ASYNC_H
+#ifndef OPENLECTURE_THUMB_ASYNC_H
+#define OPENLECTURE_THUMB_ASYNC_H
 
 #include <gtk/gtk.h>
 
@@ -36,4 +36,4 @@ GdkPaintable *ft_thumb_fixed_paintable_new(GdkPaintable *child);
  * as they widen instead of keeping a fixed 90 px strip. */
 GdkPaintable *ft_thumb_placeholder(void);
 
-#endif /* FOCUSTUBE_THUMB_ASYNC_H */
+#endif /* OPENLECTURE_THUMB_ASYNC_H */

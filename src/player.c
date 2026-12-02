@@ -1,12 +1,6 @@
 /*
- * FFmpeg demuxing/decoding with SDL2 audio output.
- *
- * ft_player_load_async() opens the stream on a GTask worker thread.  A decode
- * thread then demuxes, converts audio to S16 stereo 48 kHz for SDL, and scales
- * video to BGRA; frames are uploaded to a GdkTexture from the main thread.
- * Video is paced against the audible audio clock, or a monotonic clock when
- * there is no audio.  The decode thread only touches shared frame buffers
- * under a mutex; every GTK call happens on the main thread.
+ * FFmpeg demuxing/decoding with SDL2 audio output.  Blocking I/O and codec
+ * setup run on worker threads; GTK calls stay on the main thread.
  */
 
 #include <string.h>
@@ -187,7 +181,6 @@ typedef struct {
     gchar *audio_url;          /* separate audio-only input, or NULL */
     guint generation;
 
-    /* Owned until applied or discarded. */
     AVFormatContext *fmt;
     AVFormatContext *audio_fmt;
     AVCodecContext *vdec;
@@ -310,19 +303,18 @@ open_http_input(const gchar *url, AVFormatContext **out, const gchar *label,
 {
     AVDictionary *opts = NULL;
     av_dict_set(&opts, "user_agent",
-                "Mozilla/5.0 (X11; Linux x86_64) FocusTube/3.0", 0);
+                "Mozilla/5.0 (X11; Linux x86_64) OpenLecture/3.0", 0);
     av_dict_set(&opts, "reconnect", "1", 0);
     av_dict_set(&opts, "reconnect_streamed", "1", 0);
     av_dict_set(&opts, "reconnect_delay_max", "2", 0);
     av_dict_set(&opts, "timeout", "10000000", 0);     /* microseconds */
     av_dict_set(&opts, "rw_timeout", "10000000", 0);  /* network I/O stall */
 
-    /* A small buffer and short probe avoid several seconds of "Buffering...";
-     * 4 MB is roughly 1-2 seconds at these bitrates, and the demuxer keeps
-     * reading ahead while the first frames decode. */
-    av_dict_set(&opts, "buffer_size", "4194304", 0);
-    av_dict_set(&opts, "probesize", "2000000", 0);
-    av_dict_set(&opts, "analyzeduration", "1500000", 0);
+    /* Keep the probe short for startup, but allow a large I/O buffer so
+     * high-bitrate streams can read ahead through network jitter. */
+    av_dict_set(&opts, "buffer_size", "16777216", 0);
+    av_dict_set(&opts, "probesize", "262144", 0);
+    av_dict_set(&opts, "analyzeduration", "300000", 0);
 
     int ret = avformat_open_input(out, url, NULL, &opts);
     av_dict_free(&opts);
@@ -341,7 +333,22 @@ open_http_input(const gchar *url, AVFormatContext **out, const gchar *label,
     return TRUE;
 }
 
-/* Worker thread: all blocking network and codec setup, into res. */
+typedef struct {
+    const gchar *url;
+    const gchar *label;
+    AVFormatContext *fmt;
+    gchar *error;
+    gboolean ok;
+} InputOpenJob;
+
+static gpointer
+open_input_job(gpointer data)
+{
+    InputOpenJob *job = data;
+    job->ok = open_http_input(job->url, &job->fmt, job->label, &job->error);
+    return NULL;
+}
+
 static void
 open_worker(GTask *task, gpointer source, gpointer task_data,
             GCancellable *cancellable)
@@ -351,17 +358,34 @@ open_worker(GTask *task, gpointer source, gpointer task_data,
 
     ensure_network_init();
 
-    if (!open_http_input(r->url, &r->fmt, "video stream", &r->error))
-        return;
+    /* Adaptive formats expose picture and sound as independent URLs.  Open
+     * both at once so the audio connection does not add to startup latency. */
+    InputOpenJob audio_job = {
+        .url = r->audio_url,
+        .label = "audio stream",
+    };
+    GThread *audio_thread = r->audio_url
+        ? g_thread_new("audio-open", open_input_job, &audio_job)
+        : NULL;
 
-    /* Adaptive YouTube formats deliver picture and sound as two independent
-     * streams; muxed progressive streams (audio_url == NULL) use one. */
-    if (r->audio_url &&
-        !open_http_input(r->audio_url, &r->audio_fmt, "audio stream",
-                         &r->error))
-        return;
+    gboolean video_ok =
+        open_http_input(r->url, &r->fmt, "video stream", &r->error);
 
-    /* VAAPI when available; otherwise CPU decoding. */
+    if (audio_thread)
+        g_thread_join(audio_thread);
+    r->audio_fmt = audio_job.fmt;
+    audio_job.fmt = NULL;
+
+    if (!video_ok) {
+        g_free(audio_job.error);
+        return;
+    }
+    if (r->audio_url && !audio_job.ok) {
+        r->error = audio_job.error;
+        audio_job.error = NULL;
+        return;
+    }
+
     AVBufferRef *hw_device = NULL;
     if (av_hwdevice_ctx_create(&hw_device, AV_HWDEVICE_TYPE_VAAPI,
                                NULL, NULL, 0) < 0)
@@ -404,7 +428,7 @@ open_worker(GTask *task, gpointer source, gpointer task_data,
         if (!r->hw_decoding) {
             r->sws = sws_getContext(r->width, r->height, r->vdec->pix_fmt,
                                     r->width, r->height, AV_PIX_FMT_BGRA,
-                                    SWS_BILINEAR, NULL, NULL, NULL);
+                                    SWS_FAST_BILINEAR, NULL, NULL, NULL);
             if (!r->sws) {
                 r->error = g_strdup("cannot create video scaler");
                 return;
@@ -450,7 +474,6 @@ open_worker(GTask *task, gpointer source, gpointer task_data,
     r->ok = TRUE;
 }
 
-/* Main thread: adopt or discard the worker result. */
 static void
 open_done(GObject *source, GAsyncResult *res, gpointer user_data)
 {
@@ -703,7 +726,6 @@ ft_player_play(FtPlayer *p)
         p->external_clock = resume_pos;
     }
 
-    /* Audio-only media clears this flag at load time. */
     if (p->audio_opened && !g_atomic_int_get(&p->await_first_frame))
         SDL_PauseAudioDevice(p->audio_dev, 0);
     p->state = FT_PLAYER_PLAYING;
@@ -761,8 +783,10 @@ ft_player_seek(FtPlayer *p, gdouble seconds)
     if (!p || !p->fmt_ctx || !p->packet || seconds < 0)
         return;
 
-    /* After EOF the decode thread has exited; join it so the seek can start a
-     * new one. */
+    if (p->duration > 0 && seconds > p->duration)
+        seconds = p->duration;
+
+    /* The decode thread exits at EOF; join it so a seek can start a new one. */
     if (p->state == FT_PLAYER_ENDED && p->thread) {
         SDL_WaitThread(p->thread, NULL);
         p->thread = NULL;
@@ -770,6 +794,13 @@ ft_player_seek(FtPlayer *p, gdouble seconds)
 
     p->seek_target = seconds;
     p->seek_pending = TRUE;
+    /* Publish the target immediately.  The UI poll must not fall back to the
+     * old audio clock while the decode thread is still tearing down the
+     * previous position. */
+    p->audio_clock = seconds;
+    p->video_clock = seconds;
+    p->external_clock = seconds;
+
     if (p->state == FT_PLAYER_ENDED || p->state == FT_PLAYER_IDLE) {
         p->state = FT_PLAYER_PLAYING;
         if (!p->thread)
@@ -833,10 +864,9 @@ ft_player_get_position(FtPlayer *p)
 
     gdouble t;
 
-    /* With split inputs the audio and video timelines need not share an origin
-     * after a seek, so report position on the audio timeline; a video keyframe
-     * would otherwise make the playhead jump by seconds. */
-    if (p->audio_stream_index >= 0) {
+    if (p->seek_pending) {
+        t = p->seek_target;
+    } else if (p->audio_stream_index >= 0) {
         gdouble ac = audible_audio_clock(p);
         t = (ac >= 0) ? ac : p->audio_clock;
     } else if (p->video_clock > 0) {
@@ -903,7 +933,6 @@ push_frame_idle(gpointer user_data)
     return G_SOURCE_REMOVE;
 }
 
-/* Worker swap + schedule main-thread upload (at most one idle queued). */
 static void
 publish_video_frame(FtPlayer *p)
 {
@@ -1013,7 +1042,6 @@ receive_video_frame(FtPlayer *p)
         return TRUE;
     }
 
-    /* Pace before converting, so late frames do not burn CPU. */
     wait_for_frame_pts(p, pts);
 
     gdouble audible = audible_audio_clock(p);
@@ -1044,7 +1072,7 @@ receive_video_frame(FtPlayer *p)
         p->sws_ctx = sws_getContext(
             src->width, src->height, src->format,
             p->video_width, p->video_height, AV_PIX_FMT_BGRA,
-            SWS_BILINEAR, NULL, NULL, NULL);
+            SWS_FAST_BILINEAR, NULL, NULL, NULL);
     }
 
     if (p->back_buf && p->sws_ctx) {
@@ -1132,7 +1160,6 @@ receive_audio_frame(FtPlayer *p, AVFormatContext *ctx)
         if (got > 0) {
             gsize bytes = (gsize)got * AUDIO_OUT_CH * 2;
 
-            /* Volume is applied to the S16 samples before queueing. */
             gint volume = g_atomic_int_get(&p->volume_pct);
             if (volume < 100) {
                 gint16 *samples = (gint16 *)p->audio_buf;
@@ -1142,14 +1169,15 @@ receive_audio_frame(FtPlayer *p, AVFormatContext *ctx)
                         ((gint32)samples[i] * volume) / 100);
             }
 
-            /* ~1.5 s cushion absorbs short network hiccups. */
-            gsize cushion = (AUDIO_OUT_RATE * AUDIO_OUT_CH * 2) * 3 / 2;
+            /* Three seconds of queued audio absorbs bitrate spikes and short
+             * decode stalls without delaying the first frame. */
+            gsize cushion = (AUDIO_OUT_RATE * AUDIO_OUT_CH * 2) * 3;
             gboolean queued = FALSE;
             if (g_atomic_int_get(&p->await_first_frame)) {
                 /* The device is paused until the first picture shows, so the
-                 * queue cannot drain.  Buffer up to 3 s, then drop frames
-                 * rather than blocking video demuxing and deadlocking. */
-                if (SDL_GetQueuedAudioSize(p->audio_dev) < cushion * 2) {
+                 * queue cannot drain.  Drop frames past the cushion rather
+                 * than blocking video demuxing and deadlocking. */
+                if (SDL_GetQueuedAudioSize(p->audio_dev) < cushion) {
                     SDL_QueueAudio(p->audio_dev, p->audio_buf, bytes);
                     queued = TRUE;
                 }
@@ -1342,7 +1370,7 @@ ft_player_start_decode(FtPlayer *p)
     p->sync_start_us = g_get_monotonic_time();
     p->sync_start_pts = p->external_clock > 0 ? p->external_clock : 0;
 
-    p->thread = SDL_CreateThread(decode_thread_fn, "focustube-decode", p);
+    p->thread = SDL_CreateThread(decode_thread_fn, "openlecture-decode", p);
     if (!p->thread) {
         g_warning("SDL_CreateThread failed: %s", SDL_GetError());
         return FALSE;

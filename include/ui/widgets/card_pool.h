@@ -1,5 +1,5 @@
-#ifndef FOCUSTUBE_CARD_POOL_H
-#define FOCUSTUBE_CARD_POOL_H
+#ifndef OPENLECTURE_CARD_POOL_H
+#define OPENLECTURE_CARD_POOL_H
 
 #include <gtk/gtk.h>
 
@@ -40,4 +40,4 @@ guint ft_card_pool_size(FtCardPool *pool);
  * when its visible metadata actually changed. */
 FtCardPool *ft_video_card_pool_new(GCallback on_activated, gpointer user_data);
 
-#endif /* FOCUSTUBE_CARD_POOL_H */
+#endif /* OPENLECTURE_CARD_POOL_H */
