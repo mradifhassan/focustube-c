@@ -73,6 +73,7 @@ typedef struct {
     GtkWidget *quality_buttons[FT_STREAM_QUALITY_COUNT];
     GtkWidget *quality_checks[FT_STREAM_QUALITY_COUNT];
     GtkWidget *quality_note;
+    GtkWidget *retry_btn;        /* shown after unrecoverable playback errors */
 
     /* A quality switch reloads the selected URLs and seeks back. */
     FtStreamQualitySet *streams;
@@ -122,6 +123,9 @@ typedef struct {
     guint load_gen;           /* guards stale async stream results */
     guint last_rev;           /* app->watch_rev last applied */
     guint last_data_rev;      /* app->data_revision last applied */
+    gboolean refresh_attempted;   /* cache was invalidated for this load */
+    gboolean runtime_error_shown; /* one status update per decode failure */
+    gboolean awaiting_playback_start; /* keep "Buffering…" until frame 1 */
 
     FtCardPool *queue_pool;
     FtCardPool *related_pool;
@@ -146,6 +150,8 @@ static void update_quality_label(WatchViewData *d);
 static void update_quality_menu(WatchViewData *d);
 static void watch_quality_load(WatchViewData *d, const FtStreamQuality *q,
                                gboolean switching);
+static void watch_refresh_streams(WatchViewData *d);
+static void watch_retry_current(WatchViewData *d);
 
 static gchar *
 format_time(gdouble seconds)
@@ -350,11 +356,119 @@ ft_view_watch_save_progress(FtApp *app)
         watch_history_save(d);
 }
 
+/* Signed CDN URLs occasionally expire slightly before the cache TTL, and a
+ * stale URL fails at open time with an HTTP status.  Those need a fresh
+ * resolver run rather than another attempt at the same ladder. */
+static gboolean
+watch_error_looks_expired(const gchar *message)
+{
+    if (!message)
+        return FALSE;
+    return strstr(message, "403") || strstr(message, "Forbidden") ||
+           strstr(message, "401") || strstr(message, "Unauthorized") ||
+           strstr(message, "404") || strstr(message, "410") ||
+           strstr(message, "expired");
+}
+
+static void
+watch_hide_retry(WatchViewData *d)
+{
+    if (!d)
+        return;
+    d->runtime_error_shown = FALSE;
+    if (d->retry_btn)
+        gtk_widget_set_visible(d->retry_btn, FALSE);
+}
+
+static void
+watch_show_retry(WatchViewData *d)
+{
+    if (d && d->retry_btn)
+        gtk_widget_set_visible(d->retry_btn, TRUE);
+}
+
+static const FtStreamQuality *
+watch_next_lower_quality(WatchViewData *d, gint height)
+{
+    if (!d || !d->streams)
+        return NULL;
+
+    /* quality_menu_heights is ordered 1080, 720, 480, 360. */
+    for (guint i = 0; i < FT_STREAM_QUALITY_COUNT; i++) {
+        gint candidate = quality_menu_heights[i];
+        if (candidate >= height)
+            continue;
+        const FtStreamQuality *q =
+            ft_stream_quality_set_find(d->streams, candidate);
+        if (q)
+            return q;
+    }
+    return NULL;
+}
+
+/* Drops the cached ladder and asks yt-dlp for fresh signed URLs.  The current
+ * selected height is kept when it is available in the new response. */
+static void
+watch_refresh_streams(WatchViewData *d)
+{
+    if (!d || d->dead || !d->app)
+        return;
+
+    FtVideo *v = d->app->watch_video;
+    if (!v || !v->id) {
+        watch_set_status(d, "No video selected", TRUE);
+        watch_show_retry(d);
+        return;
+    }
+
+    d->refresh_attempted = TRUE;
+    d->load_gen++;
+    if (d->app->player)
+        ft_player_stop(d->app->player);
+
+    g_clear_pointer(&d->streams, ft_stream_quality_set_free);
+    d->loaded_height = 0;
+    d->switching = FALSE;
+    d->advance_pending = FALSE;
+    watch_hide_retry(d);
+    watch_set_status(d, "Refreshing stream…", TRUE);
+
+    ft_api_stream_cache_remove(v->id);
+    ft_api_extract_stream_url(d->app, v->id, on_stream_extracted,
+                              watch_req_new(d));
+    update_quality_menu(d);
+    update_quality_label(d);
+}
+
+/* Explicit user retry starts from the top with a fresh resolver response. */
+static void
+watch_retry_current(WatchViewData *d)
+{
+    if (!d || d->dead || !d->app || !d->app->watch_video)
+        return;
+
+    d->refresh_attempted = FALSE;
+    d->runtime_error_shown = FALSE;
+    d->selected_height = 0;
+    watch_refresh_streams(d);
+}
+
+static void
+on_retry_clicked(GtkButton *btn, gpointer user_data)
+{
+    (void)btn;
+    watch_retry_current(user_data);
+}
+
 static void
 watch_start_load(WatchViewData *d, FtVideo *v)
 {
     d->load_gen++;
     d->advance_pending = FALSE;
+    d->refresh_attempted = FALSE;
+    d->runtime_error_shown = FALSE;
+    d->awaiting_playback_start = FALSE;
+    watch_hide_retry(d);
 
     if (d->position_timer > 0) {
         g_source_remove(d->position_timer);
@@ -448,8 +562,19 @@ on_player_ready(gboolean ok, const gchar *error_message, gpointer user_data)
     }
 
     if (!ok) {
-        /* A failed quality switch restores the last working format; an
-         * initial load just reports the error. */
+        const gchar *message = error_message
+            ? error_message : "Playback failed";
+
+        /* An expired signed URL returns 401/403/410.  Re-resolving is the
+         * only fix; trying another rung of the same stale ladder would fail
+         * the same way. */
+        if (!d->refresh_attempted && watch_error_looks_expired(message)) {
+            watch_refresh_streams(d);
+            watch_req_free(req);
+            return;
+        }
+
+        /* A failed quality switch restores the last working format. */
         if (d->switching && d->loaded_height > 0 &&
             d->selected_height != d->loaded_height && d->streams) {
             const FtStreamQuality *previous =
@@ -463,11 +588,32 @@ on_player_ready(gboolean ok, const gchar *error_message, gpointer user_data)
             }
         }
 
+        /* A high rung can fail on a temporarily throttled or stalled CDN
+         * connection.  Step down one rung and keep the video playing. */
+        if (!d->switching) {
+            const FtStreamQuality *lower =
+                watch_next_lower_quality(d, d->selected_height);
+            if (lower) {
+                d->selected_height = lower->height;
+                update_quality_menu(d);
+                watch_quality_load(d, lower, FALSE);
+                watch_req_free(req);
+                return;
+            }
+        }
+
+        /* Last automatic attempt: refresh the resolver response once. */
+        if (!d->refresh_attempted) {
+            watch_refresh_streams(d);
+            watch_req_free(req);
+            return;
+        }
+
         d->switching = FALSE;
         d->resume_pos = -1;
         d->resume_pause = FALSE;
-        watch_set_status(d, error_message ? error_message : "Playback failed",
-                         TRUE);
+        watch_set_status(d, message, TRUE);
+        watch_show_retry(d);
         update_quality_label(d);
         update_quality_menu(d);
         watch_req_free(req);
@@ -476,7 +622,11 @@ on_player_ready(gboolean ok, const gchar *error_message, gpointer user_data)
 
     d->loaded_height = d->selected_height;
     d->switching = FALSE;
-    watch_set_status(d, NULL, FALSE);
+    d->refresh_attempted = FALSE;
+    d->runtime_error_shown = FALSE;
+    d->awaiting_playback_start = TRUE;
+    watch_hide_retry(d);
+    watch_set_status(d, "Buffering…", TRUE);
     ft_player_play(d->app->player);
 
     if (d->resume_pos >= 0) {
@@ -518,6 +668,7 @@ on_stream_extracted(json_object *result, const gchar *error, gpointer user_data)
     if (error || !result) {
         watch_set_status(d, error ? error : "Could not resolve video stream",
                          TRUE);
+        watch_show_retry(d);
         watch_req_free(req);
         return;
     }
@@ -526,7 +677,11 @@ on_stream_extracted(json_object *result, const gchar *error, gpointer user_data)
     g_clear_pointer(&d->streams, ft_stream_quality_set_free);
     d->streams = set;
 
-    const FtStreamQuality *q = ft_stream_quality_set_default(set);
+    /* After a retry or refresh, prefer the rung the user was already on. */
+    const FtStreamQuality *q =
+        ft_stream_quality_set_find(set, d->selected_height);
+    if (!q)
+        q = ft_stream_quality_set_default(set);
     if (q) {
         d->selected_height = q->height;
         d->loaded_height = 0;
@@ -542,6 +697,7 @@ on_stream_extracted(json_object *result, const gchar *error, gpointer user_data)
     const gchar *stream_url = ft_api_find_stream_url(result);
     if (!stream_url || !*stream_url) {
         watch_set_status(d, "No playable stream found", TRUE);
+        watch_show_retry(d);
         update_quality_menu(d);
         watch_req_free(req);
         return;
@@ -633,6 +789,22 @@ update_seekbar(gpointer user_data)
     watch_update_play_icon(d);
 
     FtPlayerState state = ft_player_get_state(player);
+    if (state == FT_PLAYER_ERROR && !d->runtime_error_shown) {
+        d->runtime_error_shown = TRUE;
+        d->awaiting_playback_start = FALSE;
+        const gchar *error = ft_player_get_error(player);
+        watch_set_status(d, error ? error : "Playback failed", TRUE);
+        watch_show_retry(d);
+    }
+    if (state == FT_PLAYER_PLAYING && d->awaiting_playback_start) {
+        if (ft_player_is_buffering(player)) {
+            if (!gtk_widget_get_visible(d->status_label))
+                watch_set_status(d, "Buffering…", TRUE);
+        } else {
+            d->awaiting_playback_start = FALSE;
+            watch_set_status(d, NULL, FALSE);
+        }
+    }
     if (!scrubbing &&
         (state == FT_PLAYER_PLAYING || state == FT_PLAYER_PAUSED) &&
         g_get_monotonic_time() - d->history_saved_us >=
@@ -1404,6 +1576,15 @@ watch_css(void)
             "  box-shadow: 0 4px 14px rgba(0,0,0,0.45);"
             "}"
             ".ft-center-play:hover { background-color: #3ea6ff; }"
+            ".ft-retry-btn {"
+            "  background-color: #1da1f2;"
+            "  color: #ffffff;"
+            "  border: none;"
+            "  border-radius: 999px;"
+            "  padding: 6px 16px;"
+            "  font-weight: 700;"
+            "}"
+            ".ft-retry-btn:hover { background-color: #3ea6ff; }"
             ".ft-volume-scale trough {"
             "  background-color: rgba(255,255,255,0.30);"
             "  min-height: 3px;"
@@ -2088,7 +2269,9 @@ watch_quality_load(WatchViewData *d, const FtStreamQuality *q,
 
     gchar *status = switching
         ? g_strdup_printf("Switching to %dp…", q->height)
-        : g_strdup("Buffering…");
+        : g_strdup_printf("Loading %dp…", q->height);
+    watch_hide_retry(d);
+    d->awaiting_playback_start = TRUE;
     watch_set_status(d, status, TRUE);
     g_free(status);
 
@@ -2134,6 +2317,8 @@ on_quality_row_clicked(GtkButton *btn, gpointer user_data)
     d->resume_pause = state != FT_PLAYER_PLAYING;
     d->selected_height = height;
     d->switching = d->loaded_height > 0;
+    d->refresh_attempted = FALSE;
+    d->runtime_error_shown = FALSE;
 
     watch_quality_load(d, q, TRUE);
 }
@@ -2835,6 +3020,15 @@ ft_view_watch_new(FtApp *app)
     gtk_widget_add_css_class(d->status_label, "dim-label");
     gtk_label_set_wrap(GTK_LABEL(d->status_label), TRUE);
     gtk_box_append(GTK_BOX(main_area), d->status_label);
+
+    d->retry_btn = gtk_button_new_with_label("Retry playback");
+    gtk_widget_add_css_class(d->retry_btn, "ft-retry-btn");
+    gtk_widget_set_halign(d->retry_btn, GTK_ALIGN_START);
+    gtk_widget_set_margin_top(d->retry_btn, 4);
+    gtk_widget_set_visible(d->retry_btn, FALSE);
+    g_signal_connect(d->retry_btn, "clicked",
+                     G_CALLBACK(on_retry_clicked), d);
+    gtk_box_append(GTK_BOX(main_area), d->retry_btn);
 
     gtk_box_append(GTK_BOX(main_area), d->title_label);
     gtk_box_append(GTK_BOX(main_area), d->channel_row);

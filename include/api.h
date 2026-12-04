@@ -54,6 +54,10 @@ gboolean ft_api_stream_cache_has(const gchar *video_id);
 guint ft_api_stream_cache_size(void);
 void ft_api_stream_cache_clear(void);
 
+/* Drops one video's memory and disk cache entry.  Used when playback finds
+ * that the signed URLs have expired before the normal four-hour TTL. */
+void ft_api_stream_cache_remove(const gchar *video_id);
+
 /* Picks the best direct stream URL from a yt-dlp ("formats") or Invidious
  * ("formatStreams" / "adaptiveFormats") response.  Returns a borrowed pointer
  * into result, or NULL. */

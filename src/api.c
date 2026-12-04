@@ -1021,6 +1021,24 @@ ft_api_stream_cache_clear(void)
     g_mutex_unlock(&g_stream_mutex);
 }
 
+void
+ft_api_stream_cache_remove(const gchar *video_id)
+{
+    if (!video_id)
+        return;
+
+    g_mutex_lock(&g_stream_mutex);
+    if (g_stream_cache)
+        g_hash_table_remove(g_stream_cache, video_id);
+    g_mutex_unlock(&g_stream_mutex);
+
+    gchar *path = stream_disk_cache_path(video_id);
+    if (path) {
+        g_unlink(path);
+        g_free(path);
+    }
+}
+
 typedef struct {
     FtApp *app;
     gchar *video_id;

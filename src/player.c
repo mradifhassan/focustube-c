@@ -335,26 +335,36 @@ open_decoder(AVFormatContext *fmt, enum AVMediaType type, int *stream_index,
     return TRUE;
 }
 
-/* Opens one HTTP(S) input and reads its stream info.  Used for the video (or
- * muxed) URL and, for adaptive quality, the audio-only URL. */
+/* Two attempts absorb a transient DNS/TLS/connect failure without turning a
+ * short network blip into a visible playback error. */
+#define OPEN_ATTEMPTS 2
+#define OPEN_RETRY_DELAY_US 450000
+
 static gboolean
-open_http_input(const gchar *url, AVFormatContext **out, const gchar *label,
-                gchar **error)
+open_http_input_once(const gchar *url, AVFormatContext **out,
+                     const gchar *label, gchar **error)
 {
+    *out = NULL;
     AVDictionary *opts = NULL;
     av_dict_set(&opts, "user_agent",
                 "Mozilla/5.0 (X11; Linux x86_64) OpenLecture/3.0", 0);
     av_dict_set(&opts, "reconnect", "1", 0);
     av_dict_set(&opts, "reconnect_streamed", "1", 0);
-    av_dict_set(&opts, "reconnect_delay_max", "2", 0);
-    av_dict_set(&opts, "timeout", "10000000", 0);     /* microseconds */
-    av_dict_set(&opts, "rw_timeout", "10000000", 0);  /* network I/O stall */
+    av_dict_set(&opts, "reconnect_on_network_error", "1", 0);
+    av_dict_set(&opts, "reconnect_on_http_error",
+                "408,429,500,502,503,504", 0);
+    av_dict_set(&opts, "reconnect_delay_max", "4", 0);
+    av_dict_set(&opts, "reconnect_max_retries", "3", 0);
+    av_dict_set(&opts, "reconnect_delay_total_max", "15", 0);
+    av_dict_set(&opts, "timeout", "12000000", 0);     /* microseconds */
+    av_dict_set(&opts, "rw_timeout", "12000000", 0);  /* network I/O stall */
 
-    /* Keep the probe short for startup, but allow a large I/O buffer so
-     * high-bitrate streams can read ahead through network jitter. */
+    /* A larger probe window costs a little startup time but copes with
+     * high-bitrate ladders whose stream metadata is split across several
+     * reads; the big I/O buffer keeps the CDN response from stalling. */
     av_dict_set(&opts, "buffer_size", "16777216", 0);
-    av_dict_set(&opts, "probesize", "262144", 0);
-    av_dict_set(&opts, "analyzeduration", "300000", 0);
+    av_dict_set(&opts, "probesize", "1048576", 0);
+    av_dict_set(&opts, "analyzeduration", "1000000", 0);
 
     int ret = avformat_open_input(out, url, NULL, &opts);
     av_dict_free(&opts);
@@ -371,6 +381,28 @@ open_http_input(const gchar *url, AVFormatContext **out, const gchar *label,
         return FALSE;
     }
     return TRUE;
+}
+
+/* Opens one HTTP(S) input and reads its stream info.  Used for the video (or
+ * muxed) URL and, for adaptive quality, the audio-only URL. */
+static gboolean
+open_http_input(const gchar *url, AVFormatContext **out, const gchar *label,
+                gchar **error)
+{
+    gchar *last_error = NULL;
+
+    for (gint attempt = 0; attempt < OPEN_ATTEMPTS; attempt++) {
+        g_clear_pointer(&last_error, g_free);
+        if (attempt > 0)
+            g_usleep(OPEN_RETRY_DELAY_US);
+        if (open_http_input_once(url, out, label, &last_error))
+            return TRUE;
+        if (attempt + 1 < OPEN_ATTEMPTS)
+            g_message("%s open failed (%s); retrying", label, last_error);
+    }
+
+    *error = last_error;
+    return FALSE;
 }
 
 typedef struct {
@@ -537,6 +569,8 @@ open_done(GObject *source, GAsyncResult *res, gpointer user_data)
         gchar *msg = g_strdup(r->error ? r->error : "cannot open stream");
         open_result_clear(r);
         p->state = FT_PLAYER_ERROR;
+        g_free(p->last_error);
+        p->last_error = g_strdup(msg);
         if (r->callback)
             r->callback(FALSE, msg, r->callback_data);
         g_free(msg);
@@ -604,6 +638,7 @@ open_done(GObject *source, GAsyncResult *res, gpointer user_data)
     p->sync_start_pts = 0;
     p->seek_pending = FALSE;
     p->state = FT_PLAYER_IDLE;
+    g_clear_pointer(&p->last_error, g_free);
 
     FtPlayerReadyFunc cb = r->callback;
     gpointer cb_data = r->callback_data;
@@ -624,6 +659,7 @@ player_load_async(FtPlayer *player, const gchar *stream_url,
 
     ft_player_stop(player);
 
+    g_clear_pointer(&player->last_error, g_free);
     player->stream_url = g_strdup(stream_url);
     player->audio_url = g_strdup(audio_url);
     if (video_area)
@@ -670,6 +706,7 @@ ft_player_load(FtPlayer *player, const gchar *stream_url, GtkWidget *video_area)
     g_return_val_if_fail(player && stream_url, FALSE);
 
     ft_player_stop(player);
+    g_clear_pointer(&player->last_error, g_free);
     player->stream_url = g_strdup(stream_url);
     if (video_area)
         player->gtk_picture = g_object_ref(video_area);
@@ -815,6 +852,7 @@ ft_player_stop(FtPlayer *p)
     p->external_clock = 0;
     p->seek_pending = FALSE;
     p->seek_skip_until = 0;
+    g_clear_pointer(&p->last_error, g_free);
 }
 
 void
@@ -960,6 +998,18 @@ FtPlayerState
 ft_player_get_state(FtPlayer *p)
 {
     return p ? p->state : FT_PLAYER_IDLE;
+}
+
+const gchar *
+ft_player_get_error(FtPlayer *p)
+{
+    return p ? p->last_error : NULL;
+}
+
+gboolean
+ft_player_is_buffering(FtPlayer *p)
+{
+    return p && g_atomic_int_get(&p->await_first_frame) != 0;
 }
 
 static gboolean
@@ -1375,7 +1425,7 @@ player_read_next(FtPlayer *p, AVPacket **out_pkt, AVFormatContext **out_ctx)
         int ret = av_read_frame(p->audio_fmt_ctx, p->audio_packet);
         if (ret == AVERROR_EXIT && (p->seek_pending || p->quit))
             return AVERROR(EAGAIN);
-        if (ret < 0 && ret != AVERROR(EAGAIN))
+        if (ret == AVERROR_EOF)
             p->audio_eof = TRUE;
         return ret;
     }
@@ -1385,7 +1435,7 @@ player_read_next(FtPlayer *p, AVPacket **out_pkt, AVFormatContext **out_ctx)
     int ret = av_read_frame(p->fmt_ctx, p->packet);
     if (ret == AVERROR_EXIT && (p->seek_pending || p->quit))
         return AVERROR(EAGAIN);
-    if (ret < 0 && ret != AVERROR(EAGAIN))
+    if (ret == AVERROR_EOF)
         p->video_eof = TRUE;
     return ret;
 }
@@ -1394,6 +1444,7 @@ static int
 decode_thread_fn(void *user_data)
 {
     FtPlayer *p = user_data;
+    gint read_failures = 0;
 
     while (!p->quit) {
         if (p->seek_pending) {
@@ -1422,10 +1473,11 @@ decode_thread_fn(void *user_data)
         AVFormatContext *pkt_ctx = NULL;
         int ret = player_read_next(p, &pkt, &pkt_ctx);
         if (ret == AVERROR(EAGAIN)) {
+            read_failures = 0;
             SDL_Delay(2);
             continue;
         }
-        if (ret < 0) {
+        if (ret == AVERROR_EOF) {
             if (!p->audio_fmt_ctx ||
                 (p->video_eof && p->audio_eof)) {
                 p->state = FT_PLAYER_ENDED;
@@ -1437,6 +1489,32 @@ decode_thread_fn(void *user_data)
             SDL_Delay(5);
             continue;
         }
+        if (ret < 0) {
+            /* A high-bitrate stream may hit a temporary CDN or TLS stall even
+             * before either input reports EOF.  Retry with a short backoff
+             * instead of treating the glitch as the end of the video. */
+            if (read_failures < 3) {
+                gchar errbuf[AV_ERROR_MAX_STRING_SIZE] = { 0 };
+                av_strerror(ret, errbuf, sizeof(errbuf));
+                g_message("stream read failed (%s); retrying", errbuf);
+                read_failures++;
+                gint delay_ms = 250 * (1 << (read_failures - 1));
+                for (gint waited = 0;
+                     waited < delay_ms && !p->quit && !p->seek_pending;
+                     waited += 20)
+                    SDL_Delay(20);
+                continue;
+            }
+
+            gchar errbuf[AV_ERROR_MAX_STRING_SIZE] = { 0 };
+            av_strerror(ret, errbuf, sizeof(errbuf));
+            g_free(p->last_error);
+            p->last_error = g_strdup_printf("Playback interrupted: %s",
+                                            errbuf);
+            p->state = FT_PLAYER_ERROR;
+            break;
+        }
+        read_failures = 0;
 
         if (pkt_ctx == p->fmt_ctx &&
             pkt->stream_index == p->video_stream_index &&

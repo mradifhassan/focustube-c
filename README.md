@@ -42,6 +42,11 @@ JavaScript runtime, and no webview.
   small FFmpeg probe window, then buffered with a 16 MB I/O buffer and a
   three-second audio cushion. Frames use fast bilinear scaling to keep high
   resolutions responsive on modest hardware.
+- **Resilient high-quality loading** — HTTP inputs retry with backoff and enable
+  FFmpeg reconnect handling. If a 1080p rung cannot open, playback steps down to
+  the next available quality; expired signed URLs trigger a fresh resolver run.
+  The buffering notice stays up until the first frame is actually on screen, and
+  unrecoverable failures expose a Retry playback button.
 - **Smooth seeking** — dragging only previews the playhead, release performs a
   single flushing seek, and the playhead stays on the requested position until
   the decode thread reaches it. An AVIO interrupt callback aborts stalled reads.

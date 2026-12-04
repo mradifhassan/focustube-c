@@ -29,6 +29,7 @@ typedef void (*FtPlayerReadyFunc)(gboolean ok, const gchar *error_message,
 
 typedef struct _FtPlayer {
     FtPlayerState state;
+    gchar *last_error;            /* owned; last open or read failure */
 
     gchar *stream_url;
     gchar *audio_url;             /* separate audio-only URL, or NULL */
@@ -150,6 +151,10 @@ gdouble ft_player_get_speed(FtPlayer *player);
 gdouble ft_player_get_duration(FtPlayer *player);
 gdouble ft_player_get_position(FtPlayer *player);
 FtPlayerState ft_player_get_state(FtPlayer *player);
+/* Borrowed error text for FT_PLAYER_ERROR, or NULL. */
+const gchar *ft_player_get_error(FtPlayer *player);
+/* TRUE while the picture for a load/seek has not been published yet. */
+gboolean ft_player_is_buffering(FtPlayer *player);
 
 gpointer ft_player_decode_thread(gpointer user_data);
 gboolean ft_player_start_decode(FtPlayer *player);

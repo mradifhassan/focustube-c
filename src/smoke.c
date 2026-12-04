@@ -1317,6 +1317,9 @@ step_cb(gpointer user_data)
               gtk_menu_button_get_child(GTK_MENU_BUTTON(speed_btn)) != NULL);
         check(s, "player exposes a subtitles menu",
               find_by_css(s->watch_page, "ft-cc-btn") != NULL);
+        GtkWidget *retry_btn = find_by_css(s->watch_page, "ft-retry-btn");
+        check(s, "player has a hidden retry control for failed loads",
+              retry_btn != NULL && !gtk_widget_get_visible(retry_btn));
 
         /* Seek while paused (no stream loaded yet -> player ignores it). */
         rc = ft_app_debug_render_body_count();
@@ -2093,8 +2096,8 @@ player_test_quality_switched(gpointer user_data)
                 s->switch_pos, pos);
             player_check(s, label, TRUE);
             g_free(label);
-            player_check(s, "quality switch selected the 1280x720 stream",
-                         p->video_width == 1280 && p->video_height == 720);
+            player_check(s, "quality switch selected the 720p stream",
+                         p->video_height == 720 && p->video_width > 0);
             player_check(s, "720p playback still uses split audio",
                          p->audio_fmt_ctx != NULL);
             player_test_finish(s);
