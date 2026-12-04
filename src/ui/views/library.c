@@ -14,13 +14,22 @@
 typedef struct {
     FtApp *app;
     GtkWidget *title;
+    GtkWidget *history_title;
+    GtkWidget *history_grid;
+    GtkWidget *history_wrap;
+    GtkWidget *history_empty;
+    GtkWidget *playlists_title;
     GtkWidget *grid;
     GtkWidget *grid_wrap;
     GtkWidget *empty;
     GList *playlists;   /* owned deep copies */
     GList *cards;       /* owned synthetic FtVideo* for FtVideoCard */
+    GList *history_items;  /* owned FtHistoryItem* */
+    GList *history_cards;  /* owned synthetic FtVideo* for FtVideoCard */
     guint last_rev;
+    guint last_history_rev;
     FtCardPool *pool;
+    FtCardPool *history_pool;
 } LibraryViewData;
 
 static void
@@ -29,8 +38,11 @@ library_view_data_free(gpointer user_data)
     LibraryViewData *d = user_data;
     if (!d) return;
     ft_card_pool_free(d->pool);
+    ft_card_pool_free(d->history_pool);
     g_list_free_full(d->cards, (GDestroyNotify)ft_video_free);
     g_list_free_full(d->playlists, (GDestroyNotify)ft_playlist_free);
+    g_list_free_full(d->history_cards, (GDestroyNotify)ft_video_free);
+    g_list_free_full(d->history_items, (GDestroyNotify)ft_history_item_free);
     g_free(d);
 }
 
@@ -39,6 +51,116 @@ on_library_back_clicked(GtkButton *btn, gpointer user_data)
 {
     (void)btn;
     ft_router_go_back(user_data);
+}
+
+static gchar *
+history_format_duration(gdouble seconds)
+{
+    gint total = (gint)seconds;
+    if (total < 0)
+        total = 0;
+    gint h = total / 3600;
+    gint m = (total % 3600) / 60;
+    gint s = total % 60;
+    if (h > 0)
+        return g_strdup_printf("%d:%02d:%02d", h, m, s);
+    return g_strdup_printf("%d:%02d", m, s);
+}
+
+static FtVideo *
+history_item_to_video(const FtHistoryItem *item)
+{
+    if (!item || !item->video_id)
+        return NULL;
+
+    FtVideo *v = ft_video_new();
+    v->id = g_strdup(item->video_id);
+    v->title = g_strdup(item->title && *item->title
+                            ? item->title : "Video");
+    v->thumbnail = g_strdup(item->thumbnail);
+    v->channel_id = g_strdup(item->channel_id);
+    v->channel_name = g_strdup(item->channel_name &&
+                               *item->channel_name
+                                   ? item->channel_name
+                                   : "YouTube Channel");
+
+    if (item->duration > 0) {
+        v->duration = history_format_duration(item->duration);
+        if (item->position > 0) {
+            gdouble pct = item->position * 100.0 / item->duration;
+            if (pct >= 95.0) {
+                g_free(v->duration);
+                v->duration = g_strdup("Watched");
+            } else if (pct >= 1.0) {
+                g_free(v->duration);
+                v->duration = g_strdup_printf("%d%%", (gint)pct);
+            }
+        }
+    }
+    return v;
+}
+
+static void
+on_history_card_activated(FtVideoCard *card, const gchar *video_id,
+                          gpointer user_data)
+{
+    (void)card;
+    LibraryViewData *d = user_data;
+    if (!video_id)
+        return;
+
+    FtVideo *video = ft_app_lookup_video_copy(d->app, video_id);
+    if (!video) {
+        for (GList *l = d->history_items; l; l = l->next) {
+            FtHistoryItem *item = l->data;
+            if (g_strcmp0(item->video_id, video_id) == 0) {
+                video = history_item_to_video(item);
+                if (video) {
+                    g_free(video->duration);
+                    video->duration = item->duration > 0
+                        ? history_format_duration(item->duration) : NULL;
+                }
+                break;
+            }
+        }
+    }
+    if (!video)
+        return;
+
+    ft_app_set_watch_video(d->app, video);
+    ft_app_clear_selected_playlist(d->app);
+    d->app->active_view = FT_VIEW_WATCH;
+    ft_app_render(d->app);
+    ft_router_sync_hash(d->app);
+}
+
+static void
+library_load_history(LibraryViewData *d)
+{
+    g_list_free_full(d->history_cards, (GDestroyNotify)ft_video_free);
+    d->history_cards = NULL;
+    g_list_free_full(d->history_items, (GDestroyNotify)ft_history_item_free);
+    d->history_items = NULL;
+
+    gchar *path = ft_storage_default_path();
+    FtStorage storage;
+    if (ft_storage_open(path, &storage)) {
+        d->history_items = ft_storage_load_history(&storage);
+        ft_storage_close(&storage);
+    }
+    g_free(path);
+
+    for (GList *l = d->history_items; l; l = l->next) {
+        FtHistoryItem *item = l->data;
+        /* A row is created when playback starts; only show videos that
+         * actually have progress worth resuming. */
+        if (item->position < 1.0)
+            continue;
+        FtVideo *v = history_item_to_video(item);
+        if (v)
+            d->history_cards = g_list_append(d->history_cards, v);
+    }
+    d->last_history_rev = d->app->history_revision;
 }
 
 static void
@@ -146,6 +268,8 @@ playlist_sort_cmp(gconstpointer a, gconstpointer b, gpointer user_data)
 static void
 library_reload(LibraryViewData *d)
 {
+    library_load_history(d);
+
     g_list_free_full(d->cards, (GDestroyNotify)ft_video_free);
     d->cards = NULL;
     g_list_free_full(d->playlists, (GDestroyNotify)ft_playlist_free);
@@ -165,13 +289,51 @@ static void
 library_sync(LibraryViewData *d)
 {
     guint count = g_list_length(d->playlists);
+    guint history_count = g_list_length(d->history_cards);
 
-    gchar *heading_text = g_strdup_printf("Saved Playlists (%u)", count);
-    gtk_label_set_text(GTK_LABEL(d->title), heading_text);
-    g_free(heading_text);
+    gtk_label_set_text(GTK_LABEL(d->title), "Library");
+    if (d->playlists_title) {
+        gchar *heading_text = g_strdup_printf("Saved Playlists (%u)", count);
+        gtk_label_set_text(GTK_LABEL(d->playlists_title), heading_text);
+        g_free(heading_text);
+    }
+
+    if (d->history_title)
+        gtk_label_set_text(GTK_LABEL(d->history_title), "Continue Watching");
+    if (d->history_grid)
+        ft_card_pool_sync(d->history_grid, d->history_pool, d->history_cards);
+    if (d->history_empty)
+        gtk_widget_set_visible(d->history_empty, history_count == 0);
 
     ft_card_pool_sync(d->grid, d->pool, d->cards);
     gtk_widget_set_visible(d->empty, count == 0);
+}
+
+static GtkWidget *
+library_flow_box_new(void)
+{
+    GtkWidget *grid = gtk_flow_box_new();
+    gtk_flow_box_set_max_children_per_line(GTK_FLOW_BOX(grid), 5);
+    gtk_flow_box_set_min_children_per_line(GTK_FLOW_BOX(grid), 1);
+    gtk_flow_box_set_row_spacing(GTK_FLOW_BOX(grid), 24);
+    gtk_flow_box_set_column_spacing(GTK_FLOW_BOX(grid), 18);
+    gtk_flow_box_set_selection_mode(GTK_FLOW_BOX(grid), GTK_SELECTION_NONE);
+    gtk_flow_box_set_homogeneous(GTK_FLOW_BOX(grid), TRUE);
+    gtk_widget_set_hexpand(grid, TRUE);
+    gtk_widget_set_valign(grid, GTK_ALIGN_START);
+    gtk_widget_set_margin_top(grid, 10);
+    return grid;
+}
+
+static GtkWidget *
+library_section_title(const gchar *text)
+{
+    GtkWidget *label = gtk_label_new(text);
+    gtk_widget_set_halign(label, GTK_ALIGN_START);
+    gtk_label_set_xalign(GTK_LABEL(label), 0);
+    gtk_widget_add_css_class(label, "heading");
+    gtk_widget_set_margin_top(label, 6);
+    return label;
 }
 
 GtkWidget *
@@ -195,7 +357,7 @@ ft_view_library_new(FtApp *app)
     gtk_box_append(GTK_BOX(header), back);
     g_signal_connect(back, "clicked", G_CALLBACK(on_library_back_clicked), app);
 
-    d->title = gtk_label_new("Saved Playlists");
+    d->title = gtk_label_new("Library");
     gtk_widget_set_halign(d->title, GTK_ALIGN_START);
     gtk_label_set_xalign(GTK_LABEL(d->title), 0);
     gtk_widget_set_hexpand(d->title, TRUE);
@@ -207,17 +369,27 @@ ft_view_library_new(FtApp *app)
     GtkWidget *content = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     gtk_widget_set_hexpand(content, TRUE);
 
-    d->grid = gtk_flow_box_new();
-    gtk_flow_box_set_max_children_per_line(GTK_FLOW_BOX(d->grid), 5);
-    gtk_flow_box_set_min_children_per_line(GTK_FLOW_BOX(d->grid), 1);
-    gtk_flow_box_set_row_spacing(GTK_FLOW_BOX(d->grid), 24);
-    gtk_flow_box_set_column_spacing(GTK_FLOW_BOX(d->grid), 18);
-    gtk_flow_box_set_selection_mode(GTK_FLOW_BOX(d->grid), GTK_SELECTION_NONE);
-    gtk_flow_box_set_homogeneous(GTK_FLOW_BOX(d->grid), TRUE);
-    gtk_widget_set_hexpand(d->grid, TRUE);
-    gtk_widget_set_valign(d->grid, GTK_ALIGN_START);
-    gtk_widget_set_margin_top(d->grid, 10);
+    d->history_title = library_section_title("Continue Watching");
+    gtk_box_append(GTK_BOX(content), d->history_title);
 
+    d->history_grid = library_flow_box_new();
+    gtk_widget_set_name(d->history_grid, "library-history-grid");
+    d->history_wrap = ft_flow_wrap_new(d->history_grid);
+    gtk_box_append(GTK_BOX(content), d->history_wrap);
+
+    d->history_empty = gtk_label_new("Videos you watch will appear here.");
+    gtk_widget_set_halign(d->history_empty, GTK_ALIGN_START);
+    gtk_label_set_xalign(GTK_LABEL(d->history_empty), 0);
+    gtk_widget_set_margin_top(d->history_empty, 8);
+    gtk_widget_add_css_class(d->history_empty, "dim-label");
+    gtk_box_append(GTK_BOX(content), d->history_empty);
+
+    d->playlists_title = library_section_title("Saved Playlists");
+    gtk_widget_set_margin_top(d->playlists_title, 26);
+    gtk_box_append(GTK_BOX(content), d->playlists_title);
+
+    d->grid = library_flow_box_new();
+    gtk_widget_set_name(d->grid, "library-playlists-grid");
     d->grid_wrap = ft_flow_wrap_new(d->grid);
     gtk_box_append(GTK_BOX(content), d->grid_wrap);
 
@@ -236,6 +408,8 @@ ft_view_library_new(FtApp *app)
 
     d->pool = ft_video_card_pool_new(
         G_CALLBACK(on_library_card_activated), d);
+    d->history_pool = ft_video_card_pool_new(
+        G_CALLBACK(on_history_card_activated), d);
 
     g_object_set_data_full(G_OBJECT(box), "library-data", d,
                            library_view_data_free);
@@ -251,7 +425,8 @@ ft_view_library_update(GtkWidget *view, FtApp *app)
 {
     LibraryViewData *d = g_object_get_data(G_OBJECT(view), "library-data");
     if (!d) return;
-    if (d->last_rev == app->data_revision)
+    if (d->last_rev == app->data_revision &&
+        d->last_history_rev == app->history_revision)
         return;
 
     library_reload(d);

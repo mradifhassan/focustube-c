@@ -76,6 +76,22 @@ find_by_type(GtkWidget *root, GType type)
 }
 
 static GtkWidget *
+find_by_name(GtkWidget *root, const gchar *name)
+{
+    if (!root)
+        return NULL;
+    if (g_strcmp0(gtk_widget_get_name(root), name) == 0)
+        return root;
+    for (GtkWidget *c = gtk_widget_get_first_child(root); c;
+         c = gtk_widget_get_next_sibling(c)) {
+        GtkWidget *found = find_by_name(c, name);
+        if (found)
+            return found;
+    }
+    return NULL;
+}
+
+static GtkWidget *
 find_by_css(GtkWidget *root, const gchar *css_class)
 {
     if (!root)
@@ -956,8 +972,15 @@ step_cb(gpointer user_data)
         check(s, "library is visible",
               g_strcmp0(visible_page(app), "library") == 0);
 
+        GtkWidget *playlist_grid =
+            find_by_name(s->library_page, "library-playlists-grid");
+        GtkWidget *history_grid =
+            find_by_name(s->library_page, "library-history-grid");
+        check(s, "library exposes history and playlist sections",
+              history_grid != NULL && playlist_grid != NULL);
+
         GtkWidget *lib_card =
-            find_by_type(s->library_page, FT_TYPE_VIDEO_CARD);
+            find_by_type(playlist_grid, FT_TYPE_VIDEO_CARD);
         check(s, "library playlists render as 16:9 video cards",
               lib_card != NULL);
         if (lib_card) {
@@ -983,7 +1006,7 @@ step_cb(gpointer user_data)
          * English channels (Khan Academy, MIT OCW, Organic Chemistry Tutor)
          * last.  Check the rendered order, not just the helper. */
         GPtrArray *lib_cards = g_ptr_array_new();
-        collect_by_type(s->library_page, FT_TYPE_VIDEO_CARD, lib_cards);
+        collect_by_type(playlist_grid, FT_TYPE_VIDEO_CARD, lib_cards);
         gboolean seen_english = FALSE, english_last = TRUE;
         guint local_cards = 0;
         for (guint i = 0; i < lib_cards->len; i++) {
@@ -1288,6 +1311,12 @@ step_cb(gpointer user_data)
         check(s, "player transport has CC and quality menu buttons",
               controls != NULL &&
               count_by_type(controls, GTK_TYPE_MENU_BUTTON) >= 2);
+        GtkWidget *speed_btn = find_by_css(s->watch_page, "ft-speed-btn");
+        check(s, "player exposes a playback speed menu",
+              speed_btn && GTK_IS_MENU_BUTTON(speed_btn) &&
+              gtk_menu_button_get_child(GTK_MENU_BUTTON(speed_btn)) != NULL);
+        check(s, "player exposes a subtitles menu",
+              find_by_css(s->watch_page, "ft-cc-btn") != NULL);
 
         /* Seek while paused (no stream loaded yet -> player ignores it). */
         rc = ft_app_debug_render_body_count();

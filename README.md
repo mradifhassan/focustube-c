@@ -29,6 +29,11 @@ JavaScript runtime, and no webview.
   Tutor) are kept last.
 - **Real playback** — FFmpeg demuxes and decodes the resolved streams and SDL2
   provides the audio output; video frames are uploaded as `GdkTexture`s.
+- **Resume and watch history** — the last position is saved while you watch and
+  restored when you return. Library shows a Continue Watching row with progress;
+  finished videos start over from the beginning.
+- **Playback controls** — persistent volume and mute state, 0.75×–2× playback
+  speed, a four-rung quality menu, and fullscreen playback.
 - **Fast stream resolution** — yt-dlp results are cached in memory and on disk
   for four hours, concurrent requests are coalesced, and the next playlist item
   is pre-resolved in the background. The `mediaconnect` player client is tried
@@ -45,8 +50,8 @@ JavaScript runtime, and no webview.
 - **Playlist-aware queue** — Up Next follows the active playlist, repeat and
   shuffle are supported, and the queue is reused instead of rebuilt. The active
   row is automatically scrolled to the top of the sidebar.
-- **Persistent state** — settings and the catalog cache live in
-  `~/.config/openlecture/openlecture.ini`.
+- **Persistent state** — settings, playback preferences, watch history, and the
+  catalog cache live in `~/.config/openlecture/openlecture.ini`.
 
 ## Requirements
 

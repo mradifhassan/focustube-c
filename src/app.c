@@ -51,6 +51,7 @@ ft_app_init(FtApp *app)
     app->data_cache = g_hash_table_new_full(g_str_hash, g_str_equal,
                                             g_free, (GDestroyNotify)ft_catalog_free);
     app->data_revision = 0;
+    app->history_revision = 0;
     app->all_videos_cache = NULL;
     app->all_videos_rev = G_MAXUINT;
     app->all_playlists_cache = NULL;
@@ -75,15 +76,14 @@ ft_app_init(FtApp *app)
     app->privacy_shield = TRUE;
 
     FtStorage storage;
-    const gchar *db_path = g_build_filename(g_get_user_config_dir(), "openlecture",
-                                            "openlecture.ini", NULL);
+    gchar *db_path = ft_storage_default_path();
     if (ft_storage_open(db_path, &storage)) {
         GList *channel_ids = NULL;
         ft_storage_load_channels(&storage, &channel_ids);
         g_list_free_full(channel_ids, g_free);
         ft_storage_close(&storage);
     }
-    g_free((gpointer)db_path);
+    g_free(db_path);
 
     GHashTable *builtin = ft_catalog_get_builtin_catalog();
     GHashTableIter iter;
@@ -506,8 +506,10 @@ ft_app_render_body(FtApp *app)
                         gtk_widget_set_visible(titlebar, TRUE);
                 }
             }
-            if (app->player && view != FT_VIEW_SEARCH)
+            if (app->player && view != FT_VIEW_SEARCH) {
+                ft_view_watch_save_progress(app);
                 ft_player_stop(app->player);
+            }
         }
     }
 

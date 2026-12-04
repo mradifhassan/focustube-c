@@ -97,6 +97,15 @@ player_close_media(FtPlayer *p)
     p->seek_pending = FALSE;
     p->seeking_now = FALSE;
 
+    g_mutex_lock(&p->audio_lock);
+    if (p->speed_stream) {
+        SDL_FreeAudioStream(p->speed_stream);
+        p->speed_stream = NULL;
+    }
+    g_clear_pointer(&p->speed_buf, g_free);
+    p->speed_buf_size = 0;
+    g_mutex_unlock(&p->audio_lock);
+
     if (p->audio_opened) {
         SDL_ClearQueuedAudio(p->audio_dev);
         SDL_CloseAudioDevice(p->audio_dev);
@@ -125,7 +134,9 @@ ft_player_new(void)
     p->audio_stream_index = -1;
     p->audio_out_rate = AUDIO_OUT_RATE;
     p->volume_pct = 100;
+    p->speed_pct = 100;
     g_mutex_init(&p->frame_lock);
+    g_mutex_init(&p->audio_lock);
     return p;
 }
 
@@ -139,7 +150,35 @@ ft_player_free(FtPlayer *p)
     g_clear_object(&p->gtk_picture);
     g_clear_object(&p->gtk_texture);
     g_mutex_clear(&p->frame_lock);
+    g_mutex_clear(&p->audio_lock);
     g_free(p);
+}
+
+/* At rates other than 1x the decoded 48 kHz samples are treated as a lower or
+ * higher input rate inside SDL's resampler, which changes duration and pitch
+ * together while the device keeps consuming at 48 kHz. */
+static gboolean
+player_rebuild_speed_stream(FtPlayer *p)
+{
+    g_mutex_lock(&p->audio_lock);
+    if (p->speed_stream) {
+        SDL_FreeAudioStream(p->speed_stream);
+        p->speed_stream = NULL;
+    }
+    g_clear_pointer(&p->speed_buf, g_free);
+    p->speed_buf_size = 0;
+
+    gint pct = p->speed_pct > 0 ? p->speed_pct : 100;
+    if (p->audio_opened && pct != 100) {
+        gint in_rate = (gint)((gint64)AUDIO_OUT_RATE * pct / 100);
+        p->speed_stream = SDL_NewAudioStream(
+            AUDIO_S16SYS, AUDIO_OUT_CH, in_rate,
+            AUDIO_S16SYS, AUDIO_OUT_CH, AUDIO_OUT_RATE);
+        if (!p->speed_stream)
+            g_warning("SDL audio speed stream failed: %s", SDL_GetError());
+    }
+    g_mutex_unlock(&p->audio_lock);
+    return p->speed_stream != NULL || pct == 100;
 }
 
 static gboolean
@@ -172,6 +211,7 @@ player_open_audio(FtPlayer *p)
     /* Unpaused only once the first video frame is on screen, so the soundtrack
      * cannot run for seconds behind a black or frozen picture. */
     SDL_PauseAudioDevice(p->audio_dev, 1);
+    player_rebuild_speed_stream(p);
     return TRUE;
 }
 
@@ -824,6 +864,37 @@ ft_player_get_volume(FtPlayer *p)
     return p ? g_atomic_int_get(&p->volume_pct) / 100.0 : 1.0;
 }
 
+void
+ft_player_set_speed(FtPlayer *p, gdouble speed)
+{
+    if (!p)
+        return;
+    if (speed < 0.5) speed = 0.5;
+    if (speed > 2.0) speed = 2.0;
+
+    gint pct = (gint)(speed * 100.0 + 0.5);
+    if (g_atomic_int_get(&p->speed_pct) == pct)
+        return;
+    g_atomic_int_set(&p->speed_pct, pct);
+
+    if (!p->audio_opened)
+        return;
+
+    player_rebuild_speed_stream(p);
+    /* Drop audio already queued at the old rate so the change is audible
+     * immediately; the decode thread refills from the current position. */
+    g_mutex_lock(&p->audio_lock);
+    if (p->audio_dev)
+        SDL_ClearQueuedAudio(p->audio_dev);
+    g_mutex_unlock(&p->audio_lock);
+}
+
+gdouble
+ft_player_get_speed(FtPlayer *p)
+{
+    return p ? g_atomic_int_get(&p->speed_pct) / 100.0 : 1.0;
+}
+
 gdouble
 ft_player_get_duration(FtPlayer *p)
 {
@@ -854,7 +925,12 @@ audible_audio_clock(FtPlayer *p)
         return -1;
 
     gdouble bytes_per_sec = (gdouble)AUDIO_OUT_RATE * AUDIO_OUT_CH * 2;
-    return p->audio_clock - (gdouble)queued / bytes_per_sec;
+    gdouble speed = g_atomic_int_get(&p->speed_pct) / 100.0;
+    if (speed <= 0)
+        speed = 1.0;
+    /* Queued bytes are in the device's 48 kHz timeline; at 2x they represent
+     * twice as much media time, so the remaining time scales with the rate. */
+    return p->audio_clock - ((gdouble)queued / bytes_per_sec) * speed;
 }
 
 gdouble
@@ -983,7 +1059,11 @@ do_seek(FtPlayer *p)
     /* Mute and pause until the seek's first video frame is shown, otherwise
      * audio starts over a frozen picture.  push_frame_idle() clears the flag. */
     if (p->audio_opened) {
+        g_mutex_lock(&p->audio_lock);
+        if (p->speed_stream)
+            SDL_AudioStreamClear(p->speed_stream);
         SDL_ClearQueuedAudio(p->audio_dev);
+        g_mutex_unlock(&p->audio_lock);
         SDL_PauseAudioDevice(p->audio_dev, 1);
     }
     g_atomic_int_set(&p->await_first_frame,
@@ -1119,6 +1199,39 @@ decode_video_packet(FtPlayer *p, AVPacket *pkt)
         ;
 }
 
+/* Converts through the speed stream when one is active, then queues the
+ * resulting 48 kHz samples.  Returns TRUE when something was queued. */
+static gboolean
+player_queue_audio(FtPlayer *p, const guint8 *data, gsize bytes)
+{
+    gboolean queued = FALSE;
+
+    g_mutex_lock(&p->audio_lock);
+    if (p->speed_stream) {
+        if (SDL_AudioStreamPut(p->speed_stream, data, (int)bytes) == 0) {
+            int available = SDL_AudioStreamAvailable(p->speed_stream);
+            if (available > 0) {
+                if (available > p->speed_buf_size) {
+                    g_free(p->speed_buf);
+                    p->speed_buf = g_malloc(available);
+                    p->speed_buf_size = available;
+                }
+                int got = SDL_AudioStreamGet(p->speed_stream,
+                                             p->speed_buf, available);
+                if (got > 0) {
+                    SDL_QueueAudio(p->audio_dev, p->speed_buf, got);
+                    queued = TRUE;
+                }
+            }
+        }
+    } else if (p->audio_dev) {
+        SDL_QueueAudio(p->audio_dev, data, bytes);
+        queued = TRUE;
+    }
+    g_mutex_unlock(&p->audio_lock);
+    return queued;
+}
+
 /* Pull one decoded audio frame, convert/queue it, and return TRUE. */
 static gboolean
 receive_audio_frame(FtPlayer *p, AVFormatContext *ctx)
@@ -1177,16 +1290,13 @@ receive_audio_frame(FtPlayer *p, AVFormatContext *ctx)
                 /* The device is paused until the first picture shows, so the
                  * queue cannot drain.  Drop frames past the cushion rather
                  * than blocking video demuxing and deadlocking. */
-                if (SDL_GetQueuedAudioSize(p->audio_dev) < cushion) {
-                    SDL_QueueAudio(p->audio_dev, p->audio_buf, bytes);
-                    queued = TRUE;
-                }
+                if (SDL_GetQueuedAudioSize(p->audio_dev) < cushion)
+                    queued = player_queue_audio(p, p->audio_buf, bytes);
             } else {
                 while (!p->quit && !p->seek_pending &&
                        SDL_GetQueuedAudioSize(p->audio_dev) > cushion)
                     SDL_Delay(5);
-                SDL_QueueAudio(p->audio_dev, p->audio_buf, bytes);
-                queued = TRUE;
+                queued = player_queue_audio(p, p->audio_buf, bytes);
             }
 
             if (queued) {

@@ -11,6 +11,9 @@ void ft_view_watch_update(GtkWidget *view, FtApp *app);
 /* Leave cinema/fullscreen mode (called when navigating away). */
 void ft_view_watch_exit_fullscreen(GtkWidget *view);
 
+/* Persist the current playback position before the player is stopped. */
+void ft_view_watch_save_progress(FtApp *app);
+
 /* Keyboard playback controls (Space/k, Left/Right, Up/Down, f, Escape).
  * Returns TRUE when the key was consumed.  Implemented by the watch page so
  * the same logic serves both the app-level capture controller and the page's

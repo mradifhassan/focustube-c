@@ -19,6 +19,13 @@
 #define FT_GROUP_PLAYLISTS  "Playlists"
 #define FT_GROUP_ROUTE      "Route"
 
+gchar *
+ft_storage_default_path(void)
+{
+    return g_build_filename(g_get_user_config_dir(), "openlecture",
+                            "openlecture.ini", NULL);
+}
+
 gboolean
 ft_storage_open(const gchar *file_path, FtStorage *storage)
 {
@@ -225,20 +232,165 @@ ft_storage_save_catalog_cache(FtStorage *storage, GHashTable *catalog)
     return ft_storage_save(storage);
 }
 
-gboolean
-ft_storage_save_history(FtStorage *storage, const gchar *video_id,
-                        const gchar *title, const gchar *channel_id,
-                        const gchar *channel_name)
+FtHistoryItem *
+ft_history_item_new(void)
 {
-    (void)storage; (void)video_id; (void)title; (void)channel_id; (void)channel_name;
-    return TRUE;
+    return g_new0(FtHistoryItem, 1);
+}
+
+FtHistoryItem *
+ft_history_item_copy(const FtHistoryItem *src)
+{
+    if (!src)
+        return NULL;
+    FtHistoryItem *item = ft_history_item_new();
+    item->video_id = g_strdup(src->video_id);
+    item->title = g_strdup(src->title);
+    item->thumbnail = g_strdup(src->thumbnail);
+    item->channel_id = g_strdup(src->channel_id);
+    item->channel_name = g_strdup(src->channel_name);
+    item->position = src->position;
+    item->duration = src->duration;
+    item->updated_at = src->updated_at;
+    return item;
+}
+
+void
+ft_history_item_free(FtHistoryItem *item)
+{
+    if (!item)
+        return;
+    g_free(item->video_id);
+    g_free(item->title);
+    g_free(item->thumbnail);
+    g_free(item->channel_id);
+    g_free(item->channel_name);
+    g_free(item);
+}
+
+static FtHistoryItem *
+history_item_from_json(const gchar *text)
+{
+    if (!text || !*text)
+        return NULL;
+
+    json_tokener *tok = json_tokener_new();
+    json_object *obj = json_tokener_parse_ex(tok, text, (int)strlen(text));
+    json_tokener_free(tok);
+    if (!obj || !json_object_is_type(obj, json_type_object)) {
+        if (obj)
+            json_object_put(obj);
+        return NULL;
+    }
+
+    FtHistoryItem *item = ft_history_item_new();
+    json_object *field = NULL;
+    if (json_object_object_get_ex(obj, "video_id", &field) && field)
+        item->video_id = g_strdup(json_object_get_string(field));
+    if (json_object_object_get_ex(obj, "title", &field) && field)
+        item->title = g_strdup(json_object_get_string(field));
+    if (json_object_object_get_ex(obj, "thumbnail", &field) && field)
+        item->thumbnail = g_strdup(json_object_get_string(field));
+    if (json_object_object_get_ex(obj, "channel_id", &field) && field)
+        item->channel_id = g_strdup(json_object_get_string(field));
+    if (json_object_object_get_ex(obj, "channel_name", &field) && field)
+        item->channel_name = g_strdup(json_object_get_string(field));
+    if (json_object_object_get_ex(obj, "position", &field) && field)
+        item->position = json_object_get_double(field);
+    if (json_object_object_get_ex(obj, "duration", &field) && field)
+        item->duration = json_object_get_double(field);
+    if (json_object_object_get_ex(obj, "updated_at", &field) && field)
+        item->updated_at = json_object_get_int64(field);
+
+    json_object_put(obj);
+    if (!item->video_id) {
+        ft_history_item_free(item);
+        return NULL;
+    }
+    return item;
+}
+
+gboolean
+ft_storage_save_history(FtStorage *storage, const FtHistoryItem *item)
+{
+    g_return_val_if_fail(storage && storage->keyfile && item &&
+                         item->video_id && *item->video_id, FALSE);
+
+    json_object *obj = json_object_new_object();
+    json_object_object_add(obj, "video_id",
+        json_object_new_string(item->video_id));
+    json_object_object_add(obj, "title",
+        json_object_new_string(item->title ? item->title : ""));
+    json_object_object_add(obj, "thumbnail",
+        json_object_new_string(item->thumbnail ? item->thumbnail : ""));
+    json_object_object_add(obj, "channel_id",
+        json_object_new_string(item->channel_id ? item->channel_id : ""));
+    json_object_object_add(obj, "channel_name",
+        json_object_new_string(item->channel_name ? item->channel_name : ""));
+    json_object_object_add(obj, "position",
+        json_object_new_double(item->position > 0 ? item->position : 0));
+    json_object_object_add(obj, "duration",
+        json_object_new_double(item->duration > 0 ? item->duration : 0));
+    json_object_object_add(obj, "updated_at",
+        json_object_new_int64(item->updated_at > 0
+                                  ? item->updated_at
+                                  : (gint64)time(NULL)));
+
+    const gchar *text = json_object_to_json_string(obj);
+    g_key_file_set_string(storage->keyfile, FT_GROUP_HISTORY,
+                          item->video_id, text);
+    json_object_put(obj);
+    return ft_storage_save(storage);
+}
+
+FtHistoryItem *
+ft_storage_load_history_item(FtStorage *storage, const gchar *video_id)
+{
+    g_return_val_if_fail(storage && storage->keyfile && video_id, NULL);
+    gchar *text = g_key_file_get_string(storage->keyfile, FT_GROUP_HISTORY,
+                                        video_id, NULL);
+    if (!text)
+        return NULL;
+    FtHistoryItem *item = history_item_from_json(text);
+    g_free(text);
+    return item;
+}
+
+static gint
+history_item_cmp(gconstpointer a, gconstpointer b)
+{
+    const FtHistoryItem *ia = a;
+    const FtHistoryItem *ib = b;
+    if (ia->updated_at != ib->updated_at)
+        return ia->updated_at > ib->updated_at ? -1 : 1;
+    return g_strcmp0(ia->video_id, ib->video_id);
 }
 
 GList *
 ft_storage_load_history(FtStorage *storage)
 {
-    (void)storage;
-    return NULL;
+    g_return_val_if_fail(storage && storage->keyfile, NULL);
+
+    gsize n_keys = 0;
+    gchar **keys = g_key_file_get_keys(storage->keyfile, FT_GROUP_HISTORY,
+                                       &n_keys, NULL);
+    GList *list = NULL;
+    for (gsize i = 0; i < n_keys; i++) {
+        FtHistoryItem *item =
+            ft_storage_load_history_item(storage, keys[i]);
+        if (item)
+            list = g_list_prepend(list, item);
+    }
+    g_strfreev(keys);
+    return g_list_sort(list, history_item_cmp);
+}
+
+gboolean
+ft_storage_clear_history(FtStorage *storage)
+{
+    g_return_val_if_fail(storage && storage->keyfile, FALSE);
+    g_key_file_remove_group(storage->keyfile, FT_GROUP_HISTORY, NULL);
+    return ft_storage_save(storage);
 }
 
 gboolean

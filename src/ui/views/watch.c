@@ -18,9 +18,19 @@
 /* Seekbar update period, in milliseconds. */
 #define SEEKBAR_UPDATE_MS 500
 
+/* Persist progress at most this often while playback is running. */
+#define HISTORY_SAVE_INTERVAL_US (10 * G_USEC_PER_SEC)
+#define HISTORY_RESUME_MIN_SECONDS 5.0
+#define HISTORY_FINISH_MARGIN_SECONDS 15.0
+
 /* Same order as FtStreamQualitySet.qualities[] and the popover rows. */
 static const gint quality_menu_heights[FT_STREAM_QUALITY_COUNT] = {
     1080, 720, 480, 360,
+};
+
+#define SPEED_OPTION_COUNT 6
+static const gdouble speed_options[SPEED_OPTION_COUNT] = {
+    0.75, 1.0, 1.25, 1.5, 1.75, 2.0,
 };
 
 /* Test hook: while disabled, real pointer motion and automatic reveals from
@@ -52,6 +62,10 @@ typedef struct {
     GtkWidget *volume_btn;
     GtkWidget *volume_icon;      /* GtkImage inside volume_btn */
     GtkWidget *volume_scale;
+    GtkWidget *speed_btn;
+    GtkWidget *speed_label;      /* "1×", "1.25×" inside speed_btn */
+    GtkWidget *speed_popover;
+    GtkWidget *speed_checks[6];
     GtkWidget *cc_btn;
     GtkWidget *quality_btn;
     GtkWidget *quality_sub_label; /* "1080p · 1920×1080" inside the popover */
@@ -94,6 +108,9 @@ typedef struct {
     GtkWidget *related_empty;
 
     guint position_timer;     /* GLib timeout id */
+    guint volume_save_timer;  /* debounces volume persistence */
+    gint64 history_saved_us;  /* monotonic time of the last history write */
+    gdouble history_saved_pos;
     guint cinema_timer;       /* fits the video into the fullscreen window */
     gulong fullscreen_notify_id;
     gboolean description_expanded;
@@ -162,6 +179,10 @@ watch_data_unref(WatchViewData *d)
         g_source_remove(d->position_timer);
         d->position_timer = 0;
     }
+    if (d->volume_save_timer > 0) {
+        g_source_remove(d->volume_save_timer);
+        d->volume_save_timer = 0;
+    }
     ft_card_pool_free(d->queue_pool);
     ft_card_pool_free(d->related_pool);
     g_clear_pointer(&d->streams, ft_stream_quality_set_free);
@@ -194,6 +215,141 @@ watch_set_status(WatchViewData *d, const gchar *text, gboolean visible)
     gtk_widget_set_visible(d->status_label, visible);
 }
 
+static gboolean
+history_position_is_resumable(const FtHistoryItem *item)
+{
+    if (!item || item->position < HISTORY_RESUME_MIN_SECONDS)
+        return FALSE;
+    if (item->duration > 0 &&
+        item->position >= item->duration - HISTORY_FINISH_MARGIN_SECONDS)
+        return FALSE;
+    return TRUE;
+}
+
+/* Creates or refreshes the history row before playback starts, preserving an
+ * existing position.  Completed videos restart from the beginning. */
+static void
+watch_history_touch(WatchViewData *d, FtVideo *v)
+{
+    if (!d || !v || !v->id)
+        return;
+
+    gchar *path = ft_storage_default_path();
+    FtStorage storage;
+    if (!ft_storage_open(path, &storage)) {
+        g_free(path);
+        return;
+    }
+    FtHistoryItem *item = ft_storage_load_history_item(&storage, v->id);
+    if (!item) {
+        item = ft_history_item_new();
+        item->video_id = g_strdup(v->id);
+    }
+
+    if (v->title && *v->title) {
+        g_free(item->title);
+        item->title = g_strdup(v->title);
+    }
+    if (v->thumbnail && *v->thumbnail) {
+        g_free(item->thumbnail);
+        item->thumbnail = g_strdup(v->thumbnail);
+    }
+    if (v->channel_id && *v->channel_id) {
+        g_free(item->channel_id);
+        item->channel_id = g_strdup(v->channel_id);
+    }
+    if (v->channel_name && *v->channel_name) {
+        g_free(item->channel_name);
+        item->channel_name = g_strdup(v->channel_name);
+    }
+
+    if (history_position_is_resumable(item)) {
+        d->resume_pos = item->position;
+    } else {
+        item->position = 0;
+        d->resume_pos = -1;
+    }
+    item->updated_at = g_get_real_time() / G_USEC_PER_SEC;
+    ft_storage_save_history(&storage, item);
+
+    d->history_saved_us = g_get_monotonic_time();
+    d->history_saved_pos = item->position;
+    d->app->history_revision++;
+
+    ft_history_item_free(item);
+    ft_storage_close(&storage);
+    g_free(path);
+}
+
+/* Writes the live player position for the current video.  Skipped while the
+ * player is idle or still opening, when there is nothing meaningful to store. */
+static void
+watch_history_save(WatchViewData *d)
+{
+    if (!d || !d->app || !d->app->player || !d->video_id)
+        return;
+
+    FtPlayer *player = d->app->player;
+    FtPlayerState state = ft_player_get_state(player);
+    if (state == FT_PLAYER_IDLE || state == FT_PLAYER_LOADING)
+        return;
+
+    gdouble pos = ft_player_get_position(player);
+    gdouble dur = ft_player_get_duration(player);
+    if (pos < 0)
+        pos = 0;
+
+    gchar *path = ft_storage_default_path();
+    FtStorage storage;
+    if (!ft_storage_open(path, &storage)) {
+        g_free(path);
+        return;
+    }
+
+    FtHistoryItem *item = ft_storage_load_history_item(&storage, d->video_id);
+    if (!item) {
+        item = ft_history_item_new();
+        item->video_id = g_strdup(d->video_id);
+
+        FtVideo *video = ft_app_lookup_video_copy(d->app, d->video_id);
+        if (!video && d->app->watch_video &&
+            g_strcmp0(d->app->watch_video->id, d->video_id) == 0)
+            video = ft_video_copy(d->app->watch_video);
+        if (video) {
+            item->title = g_strdup(video->title);
+            item->thumbnail = g_strdup(video->thumbnail);
+            item->channel_id = g_strdup(video->channel_id);
+            item->channel_name = g_strdup(video->channel_name);
+            ft_video_free(video);
+        }
+    }
+
+    item->position = pos;
+    if (dur > 0)
+        item->duration = dur;
+    item->updated_at = g_get_real_time() / G_USEC_PER_SEC;
+
+    ft_storage_save_history(&storage, item);
+    ft_storage_close(&storage);
+    ft_history_item_free(item);
+    g_free(path);
+
+    d->history_saved_us = g_get_monotonic_time();
+    d->history_saved_pos = pos;
+    d->app->history_revision++;
+}
+
+void
+ft_view_watch_save_progress(FtApp *app)
+{
+    if (!app || !app->view_pages[FT_VIEW_WATCH])
+        return;
+    WatchViewData *d = g_object_get_data(
+        G_OBJECT(app->view_pages[FT_VIEW_WATCH]), "watch-data");
+    if (d && !d->dead)
+        watch_history_save(d);
+}
+
 static void
 watch_start_load(WatchViewData *d, FtVideo *v)
 {
@@ -223,6 +379,7 @@ watch_start_load(WatchViewData *d, FtVideo *v)
         return;
     }
 
+    watch_history_touch(d, v);
     watch_set_status(d, "Resolving stream…", TRUE);
 
     ft_api_extract_stream_url(d->app, v->id, on_stream_extracted,
@@ -475,6 +632,15 @@ update_seekbar(gpointer user_data)
     watch_set_time_label(d, pos, dur);
     watch_update_play_icon(d);
 
+    FtPlayerState state = ft_player_get_state(player);
+    if (!scrubbing &&
+        (state == FT_PLAYER_PLAYING || state == FT_PLAYER_PAUSED) &&
+        g_get_monotonic_time() - d->history_saved_us >=
+            HISTORY_SAVE_INTERVAL_US &&
+        fabs(pos - d->history_saved_pos) >= 2.0) {
+        watch_history_save(d);
+    }
+
     /* Autoplay the next playlist item once, at end of stream. */
     if (!d->advance_pending && player &&
         ft_player_get_state(player) == FT_PLAYER_ENDED) {
@@ -550,7 +716,7 @@ watch_blank_cursor(void)
 static gboolean
 watch_popover_open(WatchViewData *d)
 {
-    GtkWidget *buttons[] = { d->cc_btn, d->quality_btn };
+    GtkWidget *buttons[] = { d->cc_btn, d->speed_btn, d->quality_btn };
 
     for (guint i = 0; i < G_N_ELEMENTS(buttons); i++) {
         if (!buttons[i] || !GTK_IS_MENU_BUTTON(buttons[i]))
@@ -827,6 +993,7 @@ watch_toggle_play(WatchViewData *d)
     FtPlayerState st = ft_player_get_state(player);
     if (st == FT_PLAYER_PLAYING) {
         ft_player_pause(player);
+        watch_history_save(d);
         watch_controls_show(d, FALSE);
     } else {
         if (st == FT_PLAYER_ENDED) {
@@ -856,6 +1023,119 @@ set_button_icon_size(GtkWidget *btn, gint px)
         gtk_image_set_pixel_size(GTK_IMAGE(child), px);
 }
 
+static gint
+watch_load_volume_setting(void)
+{
+    gint volume = 100;
+    gchar *path = ft_storage_default_path();
+    FtStorage storage;
+    if (ft_storage_open(path, &storage)) {
+        gchar *value = NULL;
+        if (ft_storage_load_setting(&storage, "volume", &value)) {
+            gint parsed = atoi(value);
+            if (parsed >= 0 && parsed <= 100)
+                volume = parsed;
+            g_free(value);
+        }
+        ft_storage_close(&storage);
+    }
+    g_free(path);
+    return volume;
+}
+
+static gboolean
+save_volume_setting_cb(gpointer user_data)
+{
+    WatchViewData *d = user_data;
+    d->volume_save_timer = 0;
+    if (!d->volume_scale)
+        return G_SOURCE_REMOVE;
+
+    gint value = (gint)gtk_range_get_value(GTK_RANGE(d->volume_scale));
+    gchar text[8];
+    g_snprintf(text, sizeof text, "%d", value);
+
+    gchar *path = ft_storage_default_path();
+    FtStorage storage;
+    if (ft_storage_open(path, &storage)) {
+        ft_storage_save_setting(&storage, "volume", text);
+        ft_storage_close(&storage);
+    }
+    g_free(path);
+    return G_SOURCE_REMOVE;
+}
+
+static gdouble
+watch_load_speed_setting(void)
+{
+    gdouble speed = 1.0;
+    gchar *path = ft_storage_default_path();
+    FtStorage storage;
+    if (ft_storage_open(path, &storage)) {
+        gchar *value = NULL;
+        if (ft_storage_load_setting(&storage, "speed", &value)) {
+            gdouble parsed = g_ascii_strtod(value, NULL);
+            if (parsed >= 0.5 && parsed <= 2.0)
+                speed = parsed;
+            g_free(value);
+        }
+        ft_storage_close(&storage);
+    }
+    g_free(path);
+    return speed;
+}
+
+static void
+watch_save_speed_setting(gdouble speed)
+{
+    gchar *text = g_strdup_printf("%.2f", speed);
+    gchar *path = ft_storage_default_path();
+    FtStorage storage;
+    if (ft_storage_open(path, &storage)) {
+        ft_storage_save_setting(&storage, "speed", text);
+        ft_storage_close(&storage);
+    }
+    g_free(path);
+    g_free(text);
+}
+
+static gchar *
+speed_label_text(gdouble speed)
+{
+    gdouble rounded = floor(speed + 0.5);
+    if (fabs(speed - rounded) < 0.01)
+        return g_strdup_printf("%d×", (gint)rounded);
+    if (fabs(speed * 10.0 - floor(speed * 10.0 + 0.5)) < 0.01)
+        return g_strdup_printf("%.1f×", speed);
+    return g_strdup_printf("%.2f×", speed);
+}
+
+static void
+update_speed_ui(WatchViewData *d)
+{
+    if (!d || !d->app || !d->app->player)
+        return;
+
+    gdouble speed = ft_player_get_speed(d->app->player);
+    if (d->speed_label) {
+        gchar *text = speed_label_text(speed);
+        gtk_label_set_text(GTK_LABEL(d->speed_label), text);
+        g_free(text);
+    }
+    if (d->speed_btn) {
+        gchar *text = speed_label_text(speed);
+        gchar *tip = g_strdup_printf("Playback speed: %s", text);
+        gtk_widget_set_tooltip_text(d->speed_btn, tip);
+        g_free(tip);
+        g_free(text);
+    }
+    for (guint i = 0; i < SPEED_OPTION_COUNT; i++) {
+        if (d->speed_checks[i])
+            gtk_widget_set_opacity(d->speed_checks[i],
+                fabs(speed - speed_options[i]) < 0.01 ? 1.0 : 0.0);
+    }
+}
+
 static void
 update_volume_icon(WatchViewData *d)
 {
@@ -881,6 +1161,11 @@ on_volume_changed(GtkRange *range, gpointer user_data)
     if (value > 0)
         d->last_volume = value;
     update_volume_icon(d);
+
+    if (d->volume_save_timer > 0)
+        g_source_remove(d->volume_save_timer);
+    d->volume_save_timer =
+        g_timeout_add(500, save_volume_setting_cb, d);
 }
 
 static void
@@ -906,6 +1191,7 @@ on_seek_requested(FtSeekbar *bar, gdouble seconds, gpointer user_data)
         return;
 
     ft_player_seek(d->app->player, seconds);
+    watch_history_save(d);
     watch_set_time_label(d, seconds, ft_player_get_duration(d->app->player));
 }
 
@@ -1772,6 +2058,25 @@ update_quality_menu(WatchViewData *d)
     }
 }
 
+static void
+on_speed_row_clicked(GtkButton *btn, gpointer user_data)
+{
+    WatchViewData *d = user_data;
+    gint index = GPOINTER_TO_INT(
+        g_object_get_data(G_OBJECT(btn), "speed-index"));
+    if (index < 0 || index >= SPEED_OPTION_COUNT)
+        return;
+
+    if (d->speed_popover)
+        gtk_popover_popdown(GTK_POPOVER(d->speed_popover));
+
+    gdouble speed = speed_options[index];
+    if (d->app->player)
+        ft_player_set_speed(d->app->player, speed);
+    watch_save_speed_setting(speed);
+    update_speed_ui(d);
+}
+
 /* Starts or restarts playback at one rung; on_player_ready applies the resume
  * fields once the new inputs open. */
 static void
@@ -2073,6 +2378,7 @@ watch_apply(WatchViewData *d)
     gboolean video_changed = g_strcmp0(d->video_id, new_id) != 0;
 
     if (video_changed) {
+        watch_history_save(d);
         g_free(d->video_id);
         d->video_id = g_strdup(new_id);
         d->description_expanded = FALSE;
@@ -2144,6 +2450,7 @@ watch_view_destroy(gpointer user_data)
     if (d->cinema)
         watch_set_cinema(d, FALSE);
 
+    watch_history_save(d);
     d->dead = TRUE;
     if (d->queue_scroll_tick > 0 && d->queue_list) {
         gtk_widget_remove_tick_callback(d->queue_list, d->queue_scroll_tick);
@@ -2152,6 +2459,10 @@ watch_view_destroy(gpointer user_data)
     if (d->position_timer > 0) {
         g_source_remove(d->position_timer);
         d->position_timer = 0;
+    }
+    if (d->volume_save_timer > 0) {
+        g_source_remove(d->volume_save_timer);
+        d->volume_save_timer = 0;
     }
     if (d->cinema_timer > 0) {
         g_source_remove(d->cinema_timer);
@@ -2189,6 +2500,9 @@ ft_view_watch_new(FtApp *app)
     d->description_expanded = FALSE;
     d->last_rev = G_MAXUINT;     /* forces the first apply */
     d->last_data_rev = G_MAXUINT;
+
+    if (app->player)
+        ft_player_set_speed(app->player, watch_load_speed_setting());
 
     if (app->window &&
         g_object_class_find_property(G_OBJECT_GET_CLASS(app->window),
@@ -2351,16 +2665,51 @@ ft_view_watch_new(FtApp *app)
     gtk_widget_set_size_request(d->volume_scale, 76, -1);
     gtk_widget_set_valign(d->volume_scale, GTK_ALIGN_CENTER);
     gtk_widget_add_css_class(d->volume_scale, "ft-volume-scale");
-    d->last_volume = 100.0;
+    d->last_volume = watch_load_volume_setting();
     if (d->app->player)
-        d->last_volume = ft_player_get_volume(d->app->player) * 100.0;
+        ft_player_set_volume(d->app->player, d->last_volume / 100.0);
     gtk_range_set_value(GTK_RANGE(d->volume_scale), d->last_volume);
+    update_volume_icon(d);
     g_signal_connect(d->volume_scale, "value-changed",
                      G_CALLBACK(on_volume_changed), d);
     gtk_box_append(GTK_BOX(transport), d->volume_scale);
 
+    d->speed_btn = gtk_menu_button_new();
+    gtk_widget_add_css_class(d->speed_btn, "flat");
+    gtk_widget_add_css_class(d->speed_btn, "ft-speed-btn");
+    d->speed_label = gtk_label_new(NULL);
+    gtk_menu_button_set_child(GTK_MENU_BUTTON(d->speed_btn), d->speed_label);
+    gtk_widget_set_tooltip_text(d->speed_btn, "Playback speed");
+
+    GtkWidget *speed_box = menu_popover_box();
+    gtk_box_append(GTK_BOX(speed_box), menu_heading("Playback speed"));
+    for (guint i = 0; i < SPEED_OPTION_COUNT; i++) {
+        gchar *title = speed_label_text(speed_options[i]);
+        GtkWidget *row = menu_row(title, NULL, FALSE, TRUE, NULL);
+        g_free(title);
+        gtk_widget_set_hexpand(row, TRUE);
+
+        GtkWidget *btn = gtk_button_new();
+        gtk_widget_add_css_class(btn, "flat");
+        gtk_widget_set_hexpand(btn, TRUE);
+        gtk_button_set_child(GTK_BUTTON(btn), row);
+        g_object_set_data(G_OBJECT(btn), "speed-index", GINT_TO_POINTER(i));
+        g_signal_connect(btn, "clicked",
+                         G_CALLBACK(on_speed_row_clicked), d);
+        gtk_box_append(GTK_BOX(speed_box), btn);
+        d->speed_checks[i] = gtk_widget_get_first_child(row);
+    }
+    GtkWidget *speed_pop = gtk_popover_new();
+    d->speed_popover = speed_pop;
+    gtk_popover_set_child(GTK_POPOVER(speed_pop), speed_box);
+    gtk_menu_button_set_popover(GTK_MENU_BUTTON(d->speed_btn), speed_pop);
+    g_signal_connect(speed_pop, "notify::visible",
+                     G_CALLBACK(on_control_popover_visible), d);
+    gtk_box_append(GTK_BOX(transport), d->speed_btn);
+
     d->cc_btn = gtk_menu_button_new();
     gtk_widget_add_css_class(d->cc_btn, "flat");
+    gtk_widget_add_css_class(d->cc_btn, "ft-cc-btn");
     GtkWidget *cc_icon =
         gtk_image_new_from_icon_name("media-view-subtitles-symbolic");
     gtk_image_set_pixel_size(GTK_IMAGE(cc_icon), 18);
@@ -2542,6 +2891,7 @@ ft_view_watch_new(FtApp *app)
     g_object_set_data_full(G_OBJECT(box), "watch-data", d, watch_view_destroy);
 
     watch_install_shortcuts(d);
+    update_speed_ui(d);
 
     watch_apply(d);
 

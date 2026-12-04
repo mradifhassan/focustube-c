@@ -25,10 +25,31 @@ gboolean ft_storage_save_channels(FtStorage *storage, GList *channels);
 gboolean ft_storage_load_catalog_cache(FtStorage *storage, GHashTable **out_catalog);
 gboolean ft_storage_save_catalog_cache(FtStorage *storage, GHashTable *catalog);
 
-gboolean ft_storage_save_history(FtStorage *storage, const gchar *video_id,
-                                 const gchar *title, const gchar *channel_id,
-                                 const gchar *channel_name);
-GList *ft_storage_load_history(FtStorage *storage);
+/* One watched video, ordered by updated_at when loaded.  Positions and
+ * durations are in seconds; updated_at is seconds since the Unix epoch. */
+typedef struct {
+    gchar *video_id;
+    gchar *title;
+    gchar *thumbnail;
+    gchar *channel_id;
+    gchar *channel_name;
+    gdouble position;
+    gdouble duration;
+    gint64 updated_at;
+} FtHistoryItem;
+
+FtHistoryItem *ft_history_item_new(void);
+FtHistoryItem *ft_history_item_copy(const FtHistoryItem *src);
+void ft_history_item_free(FtHistoryItem *item);
+
+gboolean ft_storage_save_history(FtStorage *storage, const FtHistoryItem *item);
+FtHistoryItem *ft_storage_load_history_item(FtStorage *storage,
+                                            const gchar *video_id);
+GList *ft_storage_load_history(FtStorage *storage);  /* newest first */
+gboolean ft_storage_clear_history(FtStorage *storage);
+
+/* ~/.config/openlecture/openlecture.ini */
+gchar *ft_storage_default_path(void);
 
 /* User-created playlists. */
 gboolean ft_storage_save_playlist(FtStorage *storage, FtPlaylist *pl);

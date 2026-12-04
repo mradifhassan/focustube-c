@@ -66,6 +66,14 @@ typedef struct _FtPlayer {
     /* 0..100, written by the UI thread and read by the decode thread. */
     gint volume_pct;
 
+    /* Playback rate as a percentage (100 = normal).  Audio is resampled into
+     * the fixed-rate device, so voices rise in pitch at faster rates. */
+    gint speed_pct;
+    GMutex audio_lock;            /* guards the speed stream and its buffer */
+    SDL_AudioStream *speed_stream;
+    guint8 *speed_buf;
+    gint speed_buf_size;
+
     /* A/V sync clocks, in seconds. */
     gdouble audio_clock;
     gdouble video_clock;
@@ -134,6 +142,10 @@ void ft_player_seek(FtPlayer *player, gdouble seconds);
  * from the GTK main thread while the decode thread is running. */
 void ft_player_set_volume(FtPlayer *player, gdouble volume);
 gdouble ft_player_get_volume(FtPlayer *player);
+
+/* Playback rate, clamped to 0.5..2.0.  Safe to call while playing. */
+void ft_player_set_speed(FtPlayer *player, gdouble speed);
+gdouble ft_player_get_speed(FtPlayer *player);
 
 gdouble ft_player_get_duration(FtPlayer *player);
 gdouble ft_player_get_position(FtPlayer *player);

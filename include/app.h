@@ -63,6 +63,7 @@ typedef struct _FtApp {
 
     GHashTable *data_cache;         /* channel_id (gchar*) -> FtCatalog* (owned) */
     guint data_revision;
+    guint history_revision;         /* bumped when watch history is written */
     GList *all_videos_cache;        /* list of FtVideo* (borrowed) */
     guint all_videos_rev;
     GList *all_playlists_cache;     /* list of FtPlaylist* (borrowed) */

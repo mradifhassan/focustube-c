@@ -349,12 +349,12 @@ ft_router_sync_hash(FtApp *app)
     gchar *hash = ft_router_build_route_hash(app);
     /* There is no location bar, so the route is persisted as a setting. */
     FtStorage storage;
-    const gchar *db_path = g_build_filename(g_get_user_config_dir(), "openlecture", "openlecture.ini", NULL);
+    gchar *db_path = ft_storage_default_path();
     if (ft_storage_open(db_path, &storage)) {
         ft_storage_save_setting(&storage, "last_route", hash);
         ft_storage_close(&storage);
     }
-    g_free((gpointer)db_path);
+    g_free(db_path);
     g_free(hash);
 }
 
