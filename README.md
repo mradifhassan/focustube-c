@@ -116,13 +116,25 @@ ninja -C builddir
 ./builddir/openlecture
 ```
 
-To install the binary, desktop entry, and icons:
+To install the binary, desktop entry, and icons system-wide:
 
 ```bash
-meson install -C builddir
+sudo meson install -C builddir
 sudo update-desktop-database /usr/local/share/applications
-sudo gtk-update-icon-cache /usr/local/share/icons/hicolor
+sudo gtk-update-icon-cache -f -t /usr/local/share/icons/hicolor
 ```
+
+For a per-user install without `sudo`:
+
+```bash
+meson setup builddir --reconfigure --prefix="$HOME/.local"
+meson install -C builddir
+update-desktop-database ~/.local/share/applications
+gtk-update-icon-cache -f -t ~/.local/share/icons/hicolor
+```
+
+Refresh the icon cache whenever the icons change; otherwise the panel keeps
+showing the previously installed image.
 
 Replacing `data/openlecture-logo.png`? Regenerate the committed hicolor
 icon set with `data/render-icons.sh` (requires ImageMagick). Normal builds do
@@ -131,8 +143,7 @@ not need ImageMagick because the rendered PNGs are checked in.
 The desktop entry is what lets the panel and task switcher associate the
 running window with `openlecture.png`. When running straight from `builddir/`,
 the window itself uses the logo but some panels show a generic executable icon
-until the entry is installed. For a per-user install without `sudo`, configure
-Meson with `--prefix="$HOME/.local"`.
+until the entry is installed.
 
 ## Keyboard shortcuts
 
