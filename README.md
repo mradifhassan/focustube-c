@@ -124,6 +124,10 @@ sudo update-desktop-database /usr/local/share/applications
 sudo gtk-update-icon-cache /usr/local/share/icons/hicolor
 ```
 
+Replacing `data/openlecture-logo.png`? Regenerate the committed hicolor
+icon set with `data/render-icons.sh` (requires ImageMagick). Normal builds do
+not need ImageMagick because the rendered PNGs are checked in.
+
 The desktop entry is what lets the panel and task switcher associate the
 running window with `openlecture.png`. When running straight from `builddir/`,
 the window itself uses the logo but some panels show a generic executable icon
@@ -210,6 +214,7 @@ openlecture/
 ├── data/
 │   ├── openlecture.desktop  Desktop entry
 │   ├── openlecture-logo.png Source logo
+│   ├── render-icons.sh      Regenerates the hicolor icon set
 │   └── icons/hicolor/       Application icon at standard sizes
 ├── include/                 Public headers and widget/view interfaces
 │   ├── app.h                Application state and view routing
