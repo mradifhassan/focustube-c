@@ -1,6 +1,7 @@
 #include <gtk/gtk.h>
 
 #include "app.h"
+#include "platform.h"
 #include "smoke.h"
 
 FtApp *g_app = NULL;
@@ -17,11 +18,10 @@ add_icon_search_paths(void)
      * binary still shows the Open Lecture icon in the launcher/taskbar. */
     gtk_icon_theme_add_resource_path(theme, "/org/openlecture/icons");
 
-    g_autofree gchar *exe = g_file_read_link("/proc/self/exe", NULL);
-    if (!exe)
+    g_autofree gchar *bindir = ft_executable_dir();
+    if (!bindir)
         return;
 
-    g_autofree gchar *bindir = g_path_get_dirname(exe);
     const gchar *relative[] = {
         "../data/icons",
         "../share/icons",
@@ -97,6 +97,9 @@ main(int argc, char **argv)
 
     g_set_prgname("openlecture");
     g_set_application_name("Open Lecture");
+    /* Must run before GTK starts so bundled Windows/macOS data directories
+     * and gdk-pixbuf loaders are visible. */
+    ft_platform_prepare_runtime();
     app = gtk_application_new(OPENLECTURE_APP_ID, G_APPLICATION_DEFAULT_FLAGS);
     g_signal_connect(app, "command-line", G_CALLBACK(on_command_line), NULL);
     g_signal_connect(app, "activate", G_CALLBACK(on_activate), NULL);

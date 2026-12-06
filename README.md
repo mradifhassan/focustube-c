@@ -13,10 +13,41 @@ JavaScript runtime, and no webview.
 
 ![Watch page](docs/screenshots/watch.png)
 
+## Download
+
+Prebuilt packages are attached to the
+[latest release](https://github.com/mradifhassan/focustube-c/releases/latest).
+The native Linux build is the supported one; the Windows and macOS files are
+preview bundles for testing.
+
+| Platform | File | Install |
+|----------|------|---------|
+| Debian / Ubuntu | `openlecture_<version>_amd64.deb` | `sudo apt install ./openlecture_*.deb` |
+| Fedora / RHEL | `openlecture-<version>-1.x86_64.rpm` | `sudo dnf install ./openlecture-*.rpm` |
+| Arch Linux | `openlecture-<version>-1-x86_64.pkg.tar.zst` | `sudo pacman -U ./openlecture-*.pkg.tar.zst` |
+| Windows (preview) | `OpenLecture-*-windows-x64.zip` | unzip and run `bin\openlecture.exe` |
+| macOS (preview) | `OpenLecture-*.dmg` | drag **Open Lecture** to Applications |
+
+Every build needs [`yt-dlp`](https://github.com/yt-dlp/yt-dlp); the Windows and
+macOS bundles ship a copy, while Linux packages recommend the distro package.
+The preview builds are unsigned, so SmartScreen/Gatekeeper may ask for
+confirmation. On macOS, clear the download quarantine once:
+
+```bash
+xattr -dr com.apple.quarantine /Applications/Open\ Lecture.app
+```
+
+On KDE Plasma, GNOME, Xfce, and other freedesktop desktops the installed entry
+appears in the application menu with the Open Lecture icon. The KDE menu cache
+and hicolor icon cache are refreshed by the per-user installer below.
+
 ## Features
 
 - **Retained GTK4 UI** — one page per view is built once and patched in place.
   Navigating or switching videos never tears down and rebuilds the widget tree.
+- **Self-contained icon** — the logo and the 16–512 px hicolor icon set are
+  compiled into the executable as a GResource, so a copied or portable binary
+  still shows the Open Lecture icon in the launcher and task switcher.
 - **Five-column HD grid** — strict 16:9 thumbnails, async loading, and a
   homogeneous layout that reflows cleanly on narrower windows. Thumbnails fall
   back from `maxresdefault` to `hqdefault` and `mqdefault` for older uploads;
@@ -31,7 +62,8 @@ JavaScript runtime, and no webview.
   provides the audio output; video frames are uploaded as `GdkTexture`s.
 - **Resume and watch history** — the last position is saved while you watch and
   restored when you return. Library shows a Continue Watching row with progress;
-  finished videos start over from the beginning.
+  finished videos start over from the beginning. Individual entries can be
+  removed from history, or the whole list cleared after confirmation.
 - **Playback controls** — persistent volume and mute state, 0.75×–2× playback
   speed, a four-rung quality menu, and fullscreen playback.
 - **Fast stream resolution** — yt-dlp results are cached in memory and on disk
@@ -39,9 +71,16 @@ JavaScript runtime, and no webview.
   is pre-resolved in the background. The `mediaconnect` player client is tried
   first, with the default, TV, and Android clients as fallbacks.
 - **Smooth playback** — video and audio inputs are probed in parallel with a
-  small FFmpeg probe window, then buffered with a 16 MB I/O buffer and a
-  three-second audio cushion. Frames use fast bilinear scaling to keep high
-  resolutions responsive on modest hardware.
+  small FFmpeg probe window, then drained by per-input reader threads into
+  compressed read-ahead queues (32 MiB video, 4 MiB audio). A one-second audio
+  cushion absorbs short decode hiccups without letting sound run ahead of the
+  picture. If a video input falls more than 1.5 seconds behind the audible
+  audio clock, playback re-syncs to the audio position instead of freezing on a
+  stale backlog. Frames use fast bilinear scaling to keep high resolutions
+  responsive on modest hardware.
+- **Hardware-friendly codecs** — the resolver prefers H.264 (`avc1`), then VP9,
+  and never selects AV1. AV1 1080p60 cannot be software-decoded smoothly on
+  typical machines, while H.264 is hardware-decoded by VAAPI when available.
 - **Resilient high-quality loading** — HTTP inputs retry with backoff and enable
   FFmpeg reconnect handling. If a 1080p rung cannot open, playback steps down to
   the next available quality; expired signed URLs trigger a fresh resolver run.
@@ -124,13 +163,29 @@ sudo update-desktop-database /usr/local/share/applications
 sudo gtk-update-icon-cache -f -t /usr/local/share/icons/hicolor
 ```
 
-For a per-user install without `sudo`:
+### Install for the current user (KDE Plasma and other desktops)
+
+```bash
+./packaging/install-local.sh          # build + install to ~/.local
+./packaging/install-local.sh --run    # ...and launch it
+```
+
+The script installs the binary, `com.openlecture.desktop`, and the full icon
+set under `~/.local`, then refreshes `update-desktop-database`,
+`gtk-update-icon-cache`, and the Plasma menu cache (`kbuildsycoca6` or
+`kbuildsycoca5`). On Plasma the launcher entry, taskbar grouping, and window
+icon all resolve without a logout. The desktop file is named after the
+application ID (`com.openlecture.desktop`) so Wayland matches it; its
+`StartupWMClass=openlecture` covers X11.
+
+You can also install manually with Meson:
 
 ```bash
 meson setup builddir --reconfigure --prefix="$HOME/.local"
 meson install -C builddir
 update-desktop-database ~/.local/share/applications
 gtk-update-icon-cache -f -t ~/.local/share/icons/hicolor
+kbuildsycoca6   # Plasma 6 menu cache, if present
 ```
 
 Refresh the icon cache whenever the icons change; otherwise the panel keeps
@@ -138,12 +193,24 @@ showing the previously installed image.
 
 Replacing `data/openlecture-logo.png`? Regenerate the committed hicolor
 icon set with `data/render-icons.sh` (requires ImageMagick). Normal builds do
-not need ImageMagick because the rendered PNGs are checked in.
+not need ImageMagick because the rendered PNGs are checked in. The icon and
+logo are also embedded in the executable, so the window still has its icon when
+run straight from `builddir/` or copied somewhere else.
 
-The desktop entry is what lets the panel and task switcher associate the
-running window with `openlecture.png`. When running straight from `builddir/`,
-the window itself uses the logo but some panels show a generic executable icon
-until the entry is installed.
+### Build release packages
+
+The `packaging/` scripts use the same source tree and write to `dist/`:
+
+```bash
+./packaging/build-deb.sh    # Debian / Ubuntu (.deb)
+./packaging/build-rpm.sh    # Fedora / RHEL (.rpm, needs rpm-build)
+./packaging/build-arch.sh   # Arch Linux (.pkg.tar.zst)
+```
+
+Windows and macOS bundles are assembled on their native CI runners by
+`packaging/build-windows.sh` and `packaging/build-macos.sh`. Pushing a `v*` tag
+runs `.github/workflows/release.yml`, which tests the UI under Xvfb, builds all
+five package types, and attaches them to the GitHub release.
 
 ## Keyboard shortcuts
 
@@ -165,16 +232,21 @@ playlist, home, …) without interrupting playback.
 ## How playback works
 
 1. `api.c` runs `yt-dlp -j --no-playlist` on a background thread and parses the
-   format ladder with json-c.
+   format ladder with json-c. H.264 (`avc1`) wins, VP9 is the fallback, and AV1
+   (`av01`) is excluded even when it is the only 1080p option; the audio track
+   still prefers the creator's original mix or Bangla.
 2. A successful response is cached for four hours in memory and in
    `~/.cache/openlecture/streams/`. A single entry covers every quality rung, so
    changing quality or reopening the app does not spawn another extractor.
 3. The watch page passes the selected video/audio URLs to `player.c`, which
    opens both inputs concurrently with FFmpeg using a small probe/analyze
-   window and a 16 MB I/O buffer.
+   window and reader threads feed compressed packet queues (32 MiB video,
+   4 MiB audio) ahead of the decoder.
 4. A decode thread scales frames to BGRA and paces them against the audible
-   SDL2 clock, keeping a three-second audio cushion for network and decode
-   jitter. Seeking flushes stale packets and aborts a stalled network read
+   SDL2 clock, keeping a one-second audio cushion for network and decode
+   jitter. If a video packet falls more than 1.5 seconds behind the audible
+   clock, the player seeks to the audio position instead of showing a frozen
+   backlog. Seeking flushes stale packets and aborts a stalled network read
    through an `AVIOInterruptCB`; the UI keeps the playhead on the requested
    target until the new position is decoded.
 5. For playlists, the next item's formats are resolved after playback starts, so
@@ -223,10 +295,14 @@ machine can reach `www.youtube.com` and that no firewall is intercepting TLS.
 openlecture/
 ├── meson.build              Build and install rules
 ├── data/
-│   ├── openlecture.desktop  Desktop entry
-│   ├── openlecture-logo.png Source logo
-│   ├── render-icons.sh      Regenerates the hicolor icon set
-│   └── icons/hicolor/       Application icon at standard sizes
+│   ├── com.openlecture.desktop  Desktop entry (matches app ID)
+│   ├── openlecture.gresource.xml  Compiled-in logo and icon set
+│   ├── openlecture-logo.png     Source logo
+│   ├── openlecture.ico          Windows executable icon
+│   ├── render-icons.sh          Regenerates the hicolor icon set
+│   └── icons/hicolor/           Application icon at standard sizes
+├── packaging/               deb/rpm/Arch/KDE/Windows/macOS packagers
+├── .github/workflows/       Tagged-release package builds
 ├── include/                 Public headers and widget/view interfaces
 │   ├── app.h                Application state and view routing
 │   ├── api.h                Async API, stream ladder, resolver cache
@@ -234,6 +310,7 @@ openlecture/
 │   └── ui/                  View and widget headers
 ├── src/
 │   ├── main.c               GtkApplication entry point
+│   ├── platform.c           Executable paths and portable bundle setup
 │   ├── app.c                Shell, retained-view router, search state
 │   ├── api.c                libcurl workers, yt-dlp resolver, disk cache
 │   ├── player.c             Decode thread, A/V sync, seeking, buffering
@@ -255,8 +332,9 @@ The binary includes two optional harnesses, both driven by environment
 variables:
 
 ```bash
-# Full UI smoke test: 183 checks over retained views, search restore,
-# seek semantics, fullscreen auto-hide, and keyboard shortcuts.
+# Full UI smoke test: 199 checks over retained views, search restore,
+# seek semantics, fullscreen auto-hide, keyboard shortcuts, history removal,
+# the AV1/VP9 resolver ladder, and the embedded icon set.
 GDK_BACKEND=x11 OPENLECTURE_SMOKE=1 OPENLECTURE_CONTROLS_HIDE_MS=120 \
   timeout 90 ./builddir/openlecture
 
@@ -282,7 +360,8 @@ Useful environment variables:
 | `OPENLECTURE_SMOKE=1` | Run the scripted UI test and quit |
 | `OPENLECTURE_PLAYER_TEST=<id>` | Run the live playback test and quit |
 
-The resolver prefers `$OPENLECTURE_YTDLP`, then `~/.local/bin/yt-dlp` (the
+The resolver prefers `$OPENLECTURE_YTDLP`, then a copy bundled beside the
+executable (portable Windows/macOS builds), then `~/.local/bin/yt-dlp` (the
 self-updating install), then `yt-dlp`/`yt-dlp_linux`/`youtube-dl` on `PATH`.
 
 ## Formatting

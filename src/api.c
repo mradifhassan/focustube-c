@@ -4,14 +4,13 @@
  */
 
 #include <string.h>
-#include <unistd.h>
 
 #include <glib/gstdio.h>
-#include <gio-unix-2.0/gio/gunixinputstream.h>
 
 #include "api.h"
 #include "app.h"
 #include "config.h"
+#include "platform.h"
 #include "storage.h"
 
 static gchar *g_last_working_instance = NULL;
@@ -514,9 +513,20 @@ ft_ytdlp_invoke_callback(gpointer user_data)
     return G_SOURCE_REMOVE;
 }
 
-/* Honours $OPENLECTURE_YTDLP, then ~/.local/bin (where users run yt-dlp -U),
- * then PATH.  Distro packages are often too old to resolve YouTube formats, so
- * the user-local copy must win over /usr/bin/yt-dlp. */
+static gboolean
+is_program_file(const gchar *path)
+{
+#ifdef G_OS_WIN32
+    return g_file_test(path, G_FILE_TEST_IS_REGULAR);
+#else
+    return g_file_test(path, G_FILE_TEST_IS_EXECUTABLE);
+#endif
+}
+
+/* Honours $OPENLECTURE_YTDLP, then a copy bundled next to the program, then
+ * ~/.local/bin (where users run yt-dlp -U), then PATH.  Distro packages are
+ * often too old to resolve YouTube formats, so the user-local copy must win
+ * over /usr/bin/yt-dlp. */
 static gchar *
 resolve_ytdlp_program(void)
 {
@@ -524,8 +534,38 @@ resolve_ytdlp_program(void)
     if (env && *env)
         return g_strdup(env);
 
+    /* Portable Windows/macOS bundles ship yt-dlp beside the executable (or in
+     * Contents/Resources/bin on macOS). */
+    gchar *bindir = ft_executable_dir();
+    if (bindir) {
+        const gchar *names[] = {
+            "yt-dlp", "yt-dlp.exe", "yt-dlp_macos", "youtube-dl",
+        };
+        for (guint i = 0; i < G_N_ELEMENTS(names); i++) {
+            gchar *path = g_build_filename(bindir, names[i], NULL);
+            if (is_program_file(path)) {
+                g_free(bindir);
+                return path;
+            }
+            g_free(path);
+        }
+#ifdef __APPLE__
+        gchar *resources = g_build_filename(bindir, "..", "Resources", "bin",
+                                            NULL);
+        gchar *candidate = g_build_filename(resources, "yt-dlp", NULL);
+        if (is_program_file(candidate)) {
+            g_free(resources);
+            g_free(bindir);
+            return candidate;
+        }
+        g_free(candidate);
+        g_free(resources);
+#endif
+        g_free(bindir);
+    }
+
     gchar *local = g_build_filename(g_get_home_dir(), ".local", "bin", "yt-dlp", NULL);
-    if (g_file_test(local, G_FILE_TEST_IS_EXECUTABLE))
+    if (is_program_file(local))
         return local;
     g_free(local);
 

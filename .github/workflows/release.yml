@@ -1,0 +1,228 @@
+name: Release packages
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  # Keep container builds reproducible and quiet.
+  DEBIAN_FRONTEND: noninteractive
+
+jobs:
+  # --------------------------------------------------------------------------
+  # Debian/Ubuntu: build in the current Ubuntu LTS container so the shared
+  # library dependencies match the packages users install.
+  # --------------------------------------------------------------------------
+  deb:
+    name: Debian/Ubuntu package
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build and test in Ubuntu 26.04
+        run: |
+          docker run --rm -v "$PWD:/src" -w /src ubuntu:26.04 bash -c '
+            set -eux
+            apt-get update
+            apt-get install -y --no-install-recommends \
+              build-essential meson ninja-build pkg-config git ca-certificates \
+              libgtk-4-dev libsdl2-dev libavformat-dev libavcodec-dev \
+              libswscale-dev libswresample-dev libavutil-dev \
+              libcurl4-openssl-dev libjson-c-dev libcairo2-dev libpango1.0-dev \
+              xvfb
+            meson setup builddir --buildtype=release --prefix=/usr
+            ninja -C builddir
+            XDG_CONFIG_HOME=$(mktemp -d) \
+              xvfb-run -a env OPENLECTURE_SMOKE=1 ./builddir/openlecture
+            BUILDDIR=builddir ./packaging/build-deb.sh
+          '
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-deb
+          path: dist/*.deb
+          if-no-files-found: error
+
+  # --------------------------------------------------------------------------
+  # Fedora/RHEL: RPM Fusion supplies ffmpeg-devel.
+  # --------------------------------------------------------------------------
+  rpm:
+    name: Fedora package
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build and test in Fedora
+        run: |
+          docker run --rm -v "$PWD:/src" -w /src fedora:latest bash -c '
+            set -eux
+            dnf install -y \
+              meson ninja-build gcc pkgconf-pkg-config git ca-certificates \
+              gtk4-devel SDL2-devel libcurl-devel json-c-devel \
+              rpm-build desktop-file-utils xorg-x11-server-Xvfb
+            dnf install -y \
+              "https://download1.rpmfusion.org/free/fedora/rpmfusion-free-release-$(rpm -E %fedora).noarch.rpm"
+            dnf install -y ffmpeg-devel
+            meson setup builddir --buildtype=release --prefix=/usr
+            ninja -C builddir
+            XDG_CONFIG_HOME=$(mktemp -d) \
+              xvfb-run -a env OPENLECTURE_SMOKE=1 ./builddir/openlecture
+            BUILDDIR=builddir ./packaging/build-rpm.sh
+          '
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-rpm
+          path: dist/*.rpm
+          if-no-files-found: error
+
+  # --------------------------------------------------------------------------
+  # Arch Linux: build inside the rolling base-devel image.
+  # --------------------------------------------------------------------------
+  arch:
+    name: Arch package
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build and test in Arch Linux
+        run: |
+          docker run --rm -v "$PWD:/src" -w /src archlinux:base-devel bash -c '
+            set -eux
+            pacman -Syu --noconfirm --needed \
+              meson ninja gtk4 sdl2 ffmpeg curl json-c gdk-pixbuf2 \
+              hicolor-icon-theme desktop-file-utils xorg-server-xvfb
+            meson setup builddir --buildtype=release --prefix=/usr
+            ninja -C builddir
+            XDG_CONFIG_HOME=$(mktemp -d) \
+              xvfb-run -a env OPENLECTURE_SMOKE=1 ./builddir/openlecture
+            BUILDDIR=builddir ./packaging/build-arch.sh
+          '
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-arch
+          path: dist/*.pkg.tar.zst
+          if-no-files-found: error
+
+  # --------------------------------------------------------------------------
+  # Windows: portable .exe bundle (GTK4 + SDL2 + FFmpeg DLLs are included).
+  # --------------------------------------------------------------------------
+  windows:
+    name: Windows package (preview)
+    runs-on: windows-latest
+    continue-on-error: true
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: >-
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-meson
+            mingw-w64-x86_64-ninja
+            mingw-w64-x86_64-pkgconf
+            mingw-w64-x86_64-gtk4
+            mingw-w64-x86_64-SDL2
+            mingw-w64-x86_64-ffmpeg
+            mingw-w64-x86_64-curl
+            mingw-w64-x86_64-json-c
+            mingw-w64-x86_64-gdk-pixbuf2
+            mingw-w64-x86_64-hicolor-icon-theme
+            zip
+
+      - name: Build
+        run: |
+          meson setup builddir --buildtype=release --prefix=/mingw64
+          ninja -C builddir
+
+      - name: Assemble portable bundle
+        run: ./packaging/build-windows.sh
+
+      - name: Download yt-dlp
+        run: |
+          curl -L --fail -o dist/OpenLecture/bin/yt-dlp.exe \
+            https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe
+
+      - name: Zip portable bundle
+        run: |
+          cd dist
+          zip -qr "OpenLecture-${{ github.ref_name }}-windows-x64.zip" OpenLecture
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-exe
+          path: dist/*.zip
+          if-no-files-found: error
+
+  # --------------------------------------------------------------------------
+  # macOS: .app bundle inside a .dmg.  Unsigned preview build.
+  # --------------------------------------------------------------------------
+  macos:
+    name: macOS package (preview)
+    runs-on: macos-14
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          brew install gtk4 sdl2 ffmpeg json-c curl meson ninja pkg-config dylibbundler
+
+      - name: Build
+        run: |
+          meson setup builddir --buildtype=release
+          ninja -C builddir
+
+      - name: Assemble app bundle
+        run: ./packaging/build-macos.sh
+
+      - name: Download yt-dlp
+        run: |
+          curl -L --fail -o "dist/OpenLecture.app/Contents/Resources/bin/yt-dlp" \
+            https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_macos
+          chmod +x "dist/OpenLecture.app/Contents/Resources/bin/yt-dlp"
+
+      - name: Create dmg
+        run: |
+          hdiutil create -volname "Open Lecture" -srcfolder dist/OpenLecture.app \
+            -ov -format UDZO "dist/OpenLecture-${GITHUB_REF_NAME}-macos.dmg"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-dmg
+          path: dist/*.dmg
+          if-no-files-found: error
+
+  # --------------------------------------------------------------------------
+  # Attach every artifact to the GitHub release for a tag.
+  # --------------------------------------------------------------------------
+  release:
+    name: Publish release
+    needs: [deb, rpm, arch, windows, macos]
+    if: always() && startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Show artifacts
+        run: find artifacts -maxdepth 2 -type f -printf '%p %s bytes\n' || true
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*
+          generate_release_notes: true
+          fail_on_unmatched_files: false

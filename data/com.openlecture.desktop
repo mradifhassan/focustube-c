@@ -7,6 +7,6 @@ Exec=openlecture
 Icon=openlecture
 Terminal=false
 Categories=AudioVideo;Player;
-Keywords=lecture;video;youtube;education;
+Keywords=lecture;video;youtube;education;playlist;
 StartupNotify=true
 StartupWMClass=openlecture

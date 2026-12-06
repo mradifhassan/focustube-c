@@ -50,6 +50,7 @@ sources = [
   'src/catalog.c',
   'src/catalog_data_gen.c',
   'src/router.c',
+  'src/platform.c',
   'src/player.c',
   'src/ui/widgets/video_card.c',
   'src/ui/widgets/avatar.c',
@@ -67,6 +68,16 @@ sources = [
   'src/ui/views/isolated.c',
 ]
 
+# A Windows resource gives the .exe its own taskbar/Explorer icon.
+if host_machine.system() == 'windows'
+  windows = import('windows')
+  sources += windows.compile_resources(
+    'data/openlecture.rc',
+    include_directories: include_directories('data'),
+    depends: files('data/openlecture.ico'),
+  )
+endif
+
 # ---------------------------------------------------------------- executable
 executable('openlecture',
   sources, app_resources,
@@ -79,7 +90,7 @@ executable('openlecture',
 )
 
 # ---------------------------------------------------------------- install
-install_data('data/openlecture.desktop',
+install_data('data/com.openlecture.desktop',
   install_dir: join_paths(get_option('datadir'), 'applications'),
 )
 install_subdir('data/icons/hicolor',
