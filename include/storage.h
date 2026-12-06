@@ -46,6 +46,7 @@ gboolean ft_storage_save_history(FtStorage *storage, const FtHistoryItem *item);
 FtHistoryItem *ft_storage_load_history_item(FtStorage *storage,
                                             const gchar *video_id);
 GList *ft_storage_load_history(FtStorage *storage);  /* newest first */
+gboolean ft_storage_remove_history(FtStorage *storage, const gchar *video_id);
 gboolean ft_storage_clear_history(FtStorage *storage);
 
 /* ~/.config/openlecture/openlecture.ini */

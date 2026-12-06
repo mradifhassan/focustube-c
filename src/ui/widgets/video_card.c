@@ -20,12 +20,15 @@ struct _FtVideoCard {
     GtkWidget *title_label;
     GtkWidget *channel_label;
     GtkWidget *avatar_label;
+    GtkWidget *remove_button;
+    gboolean removable;
 };
 
 G_DEFINE_TYPE(FtVideoCard, ft_video_card, GTK_TYPE_BOX)
 
 enum {
     VIDEO_ACTIVATED,
+    VIDEO_REMOVE_REQUESTED,
     LAST_SIGNAL
 };
 
@@ -83,7 +86,18 @@ card_css(void)
         ".ft-av-emerald { background-color: #059669; }"
         ".ft-av-amber { background-color: #d97706; }"
         ".ft-av-indigo { background-color: #4f46e5; }"
-        ".ft-av-default { background-color: #0f766e; }");
+        ".ft-av-default { background-color: #0f766e; }"
+        ".ft-card-remove {"
+        "  min-width: 24px;"
+        "  min-height: 24px;"
+        "  padding: 0;"
+        "  border-radius: 999px;"
+        "  opacity: 0.55;"
+        "}"
+        ".ft-card-remove:hover {"
+        "  opacity: 1;"
+        "  background-color: rgba(255,255,255,0.12);"
+        "}");
 
     gtk_style_context_add_provider_for_display(
         gdk_display_get_default(), GTK_STYLE_PROVIDER(css),
@@ -237,12 +251,44 @@ static gboolean
 ft_video_card_click(GtkGestureClick *gesture, gint n_press, gdouble x, gdouble y,
                     gpointer user_data)
 {
-    (void)gesture; (void)n_press; (void)x; (void)y;
+    (void)gesture; (void)n_press;
     FtVideoCard *card = FT_VIDEO_CARD(user_data);
+
+    /* The remove button sits inside the clickable card.  Its own click
+     * handler emits the removal; do not also open the video. */
+    if (card->remove_button && gtk_widget_get_visible(card->remove_button) &&
+        gtk_widget_get_mapped(GTK_WIDGET(card))) {
+        GtkWidget *picked = gtk_widget_pick(GTK_WIDGET(card), x, y,
+                                            GTK_PICK_DEFAULT);
+        for (GtkWidget *w = picked; w; w = gtk_widget_get_parent(w)) {
+            if (w == card->remove_button)
+                return TRUE;
+        }
+    }
+
     if (card->video && card->video->id)
         g_signal_emit(card, video_card_signals[VIDEO_ACTIVATED], 0,
                       card->video->id);
     return TRUE;
+}
+
+static void
+ft_video_card_remove_clicked(GtkButton *button, gpointer user_data)
+{
+    (void)button;
+    FtVideoCard *card = FT_VIDEO_CARD(user_data);
+    if (card->video && card->video->id)
+        g_signal_emit(card, video_card_signals[VIDEO_REMOVE_REQUESTED], 0,
+                      card->video->id);
+}
+
+void
+ft_video_card_set_removable(FtVideoCard *card, gboolean removable)
+{
+    g_return_if_fail(FT_IS_VIDEO_CARD(card));
+    card->removable = removable;
+    if (card->remove_button)
+        gtk_widget_set_visible(card->remove_button, removable);
 }
 
 static GtkWidget *
@@ -340,6 +386,19 @@ ft_video_card_build(FtVideoCard *card)
     gtk_box_append(GTK_BOX(text), card->title_label);
     gtk_box_append(GTK_BOX(text), card->channel_label);
     gtk_box_append(GTK_BOX(meta), text);
+
+    card->remove_button = gtk_button_new_from_icon_name("window-close-symbolic");
+    gtk_widget_add_css_class(card->remove_button, "flat");
+    gtk_widget_add_css_class(card->remove_button, "ft-card-remove");
+    gtk_widget_set_halign(card->remove_button, GTK_ALIGN_END);
+    gtk_widget_set_valign(card->remove_button, GTK_ALIGN_START);
+    gtk_widget_set_tooltip_text(card->remove_button,
+                               "Remove from Continue Watching");
+    gtk_widget_set_visible(card->remove_button, FALSE);
+    g_signal_connect(card->remove_button, "clicked",
+                     G_CALLBACK(ft_video_card_remove_clicked), card);
+    gtk_box_append(GTK_BOX(meta), card->remove_button);
+
     gtk_box_append(GTK_BOX(card), meta);
 }
 
@@ -367,6 +426,10 @@ ft_video_card_class_init(FtVideoCardClass *klass)
 
     video_card_signals[VIDEO_ACTIVATED] = g_signal_new(
         FT_VIDEO_CARD_SIGNAL_ACTIVATED, G_TYPE_FROM_CLASS(klass),
+        G_SIGNAL_RUN_LAST, 0, NULL, NULL, g_cclosure_marshal_generic,
+        G_TYPE_NONE, 1, G_TYPE_STRING);
+    video_card_signals[VIDEO_REMOVE_REQUESTED] = g_signal_new(
+        FT_VIDEO_CARD_SIGNAL_REMOVE, G_TYPE_FROM_CLASS(klass),
         G_SIGNAL_RUN_LAST, 0, NULL, NULL, g_cclosure_marshal_generic,
         G_TYPE_NONE, 1, G_TYPE_STRING);
 }

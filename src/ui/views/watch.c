@@ -15,8 +15,9 @@
 #include "ui/widgets/thumb_async.h"
 #include "ui/widgets/avatar.h"
 
-/* Seekbar update period, in milliseconds. */
-#define SEEKBAR_UPDATE_MS 500
+/* Seekbar update period, in milliseconds.  The timer only touches player
+ * state and widget properties, so a finer step stays lightweight. */
+#define SEEKBAR_UPDATE_MS 250
 
 /* Persist progress at most this often while playback is running. */
 #define HISTORY_SAVE_INTERVAL_US (10 * G_USEC_PER_SEC)

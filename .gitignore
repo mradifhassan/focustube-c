@@ -1,0 +1,8 @@
+# Meson build trees
+/build*/
+/dist/
+# Editor and crash leftovers
+*.swp
+*.swo
+*~
+core

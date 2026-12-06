@@ -21,7 +21,49 @@
 #define AUDIO_OUT_RATE  48000
 #define AUDIO_OUT_CH    2
 
+/* Compressed packet read-ahead kept by the reader threads.  32 MiB is roughly
+ * half a minute of 1080p video (or well over a minute at typical lecture
+ * bitrates) and enough to ride out CDN and Wi-Fi stalls.  Audio is separate
+ * because it is only a few hundred KiB per minute. */
+#define VIDEO_QUEUE_CAP_BYTES (32u * 1024u * 1024u)
+#define AUDIO_QUEUE_CAP_BYTES (4u * 1024u * 1024u)
+#define AUDIO_TARGET_CUSHION  0.5
+/* Keep decoded audio only slightly ahead of the picture.  A multi-second
+ * cushion lets a video stall turn into a long audio-only lead that the
+ * decoder then has to work through after the network recovers. */
+#define AUDIO_MAX_CUSHION     1.0
+/* A recovered input can leave seconds of queued video behind the audible
+ * position.  Decoding that backlog would keep the picture frozen, so the
+ * decoder re-seeks to the audio clock instead. */
+#define VIDEO_RESYNC_LAG      1.5
+#define VIDEO_RESYNC_MIN_US   (2 * G_USEC_PER_SEC)
+
+typedef struct {
+    AVPacket *pkt;
+    gboolean is_audio;
+} FtQueuedPacket;
+
+struct _FtReader {
+    FtPlayer *player;
+    AVFormatContext *ctx;
+    gboolean audio_input;         /* separate audio URL rather than video/muxed */
+    gboolean eof;
+    gint failures;
+};
+
 static gboolean push_frame_idle(gpointer user_data);
+static gpointer reader_thread_fn(gpointer data);
+static void player_join_readers(FtPlayer *p);
+
+static gdouble
+audio_cushion_seconds(FtPlayer *p)
+{
+    if (!p->audio_opened || !p->audio_dev)
+        return 0;
+    guint queued = SDL_GetQueuedAudioSize(p->audio_dev);
+    return (gdouble)queued /
+           (gdouble)(AUDIO_OUT_RATE * AUDIO_OUT_CH * 2);
+}
 
 static void
 ensure_network_init(void)
@@ -42,7 +84,8 @@ player_interrupt_cb(void *opaque)
     FtPlayer *p = opaque;
     if (!p)
         return 0;
-    return p->quit || (p->seek_pending && !p->seeking_now);
+    return p->quit || p->reader_abort ||
+           (p->seek_pending && !p->seeking_now);
 }
 
 /* Must run after every input is opened. */
@@ -56,7 +99,191 @@ player_install_interrupt(FtPlayer *p)
         p->audio_fmt_ctx->interrupt_callback = cb;
 }
 
-/* Main thread only, after the decode thread has been joined. */
+static void
+queued_packet_free(gpointer data)
+{
+    FtQueuedPacket *qp = data;
+    if (!qp)
+        return;
+    av_packet_free(&qp->pkt);
+    g_free(qp);
+}
+
+/* Drop every buffered packet.  Callers must hold no read lock; the reader
+ * threads are paused or joined while this runs. */
+static void
+player_flush_packets(FtPlayer *p)
+{
+    g_mutex_lock(&p->read_lock);
+    while (!g_queue_is_empty(p->video_packets))
+        queued_packet_free(g_queue_pop_head(p->video_packets));
+    while (!g_queue_is_empty(p->audio_packets))
+        queued_packet_free(g_queue_pop_head(p->audio_packets));
+    p->video_packet_bytes = 0;
+    p->audio_packet_bytes = 0;
+    if (p->reader_video)
+        p->reader_video->eof = FALSE;
+    if (p->reader_audio)
+        p->reader_audio->eof = FALSE;
+    p->reader_eof_video = FALSE;
+    p->reader_eof_audio = FALSE;
+    p->read_error = FALSE;
+    g_cond_broadcast(&p->read_cond);
+    g_mutex_unlock(&p->read_lock);
+}
+
+/* Move a demuxed packet into the read-ahead queue.  Muxed inputs keep both
+ * kinds in one queue so a single reader can fill it in order; split inputs
+ * use separate queues so a video stall cannot block the audio reader.
+ * read_lock must be held. */
+static void
+player_queue_packet_locked(FtPlayer *p, AVPacket *pkt, gboolean audio_input,
+                           gboolean is_audio)
+{
+    FtQueuedPacket *qp = g_new0(FtQueuedPacket, 1);
+    qp->pkt = av_packet_alloc();
+    qp->is_audio = is_audio;
+    if (!qp->pkt) {
+        g_free(qp);
+        av_packet_unref(pkt);
+        return;
+    }
+    av_packet_move_ref(qp->pkt, pkt);
+
+    if (audio_input) {
+        g_queue_push_tail(p->audio_packets, qp);
+        p->audio_packet_bytes += qp->pkt->size;
+    } else {
+        g_queue_push_tail(p->video_packets, qp);
+        p->video_packet_bytes += qp->pkt->size;
+    }
+}
+
+/* read_lock must be held.  Wakes readers that were waiting on a full queue. */
+static FtQueuedPacket *
+player_take_packet_locked(FtPlayer *p, gboolean audio_queue)
+{
+    GQueue *q = audio_queue ? p->audio_packets : p->video_packets;
+    FtQueuedPacket *qp = g_queue_pop_head(q);
+    if (!qp)
+        return NULL;
+
+    gsize *bytes = audio_queue ? &p->audio_packet_bytes
+                               : &p->video_packet_bytes;
+    gsize size = (gsize)qp->pkt->size;
+    *bytes = *bytes >= size ? *bytes - size : 0;
+    g_cond_broadcast(&p->read_cond);
+    return qp;
+}
+
+static void
+player_reader_error(FtPlayer *p, int err)
+{
+    gchar errbuf[AV_ERROR_MAX_STRING_SIZE] = { 0 };
+    av_strerror(err, errbuf, sizeof(errbuf));
+
+    g_mutex_lock(&p->read_lock);
+    g_free(p->last_error);
+    p->last_error = g_strdup_printf("Playback interrupted: %s", errbuf);
+    p->read_error = TRUE;
+    p->reader_abort = TRUE;
+    g_cond_broadcast(&p->read_cond);
+    g_mutex_unlock(&p->read_lock);
+}
+
+/* One thread per input.  Each input has exactly one thread calling
+ * av_read_frame(), which is what makes the FFmpeg contexts safe to read while
+ * the decode thread presents frames or seeks.  A stalled video socket only
+ * fills its own queue; audio keeps flowing from its separate reader. */
+static gpointer
+reader_thread_fn(gpointer data)
+{
+    FtReader *r = data;
+    FtPlayer *p = r->player;
+    AVPacket *pkt = av_packet_alloc();
+
+    if (!pkt) {
+        player_reader_error(p, AVERROR(ENOMEM));
+        return NULL;
+    }
+
+    for (;;) {
+        g_mutex_lock(&p->read_lock);
+        for (;;) {
+            if (p->quit || p->reader_abort) {
+                g_mutex_unlock(&p->read_lock);
+                goto done;
+            }
+            gsize bytes = r->audio_input
+                ? p->audio_packet_bytes : p->video_packet_bytes;
+            gsize cap = r->audio_input
+                ? AUDIO_QUEUE_CAP_BYTES : VIDEO_QUEUE_CAP_BYTES;
+            if (!p->reader_paused && !p->seek_pending && !r->eof &&
+                bytes < cap)
+                break;
+            g_cond_wait(&p->read_cond, &p->read_lock);
+        }
+        g_atomic_int_inc(&p->readers_busy);
+        g_mutex_unlock(&p->read_lock);
+
+        int ret = av_read_frame(r->ctx, pkt);
+
+        g_mutex_lock(&p->read_lock);
+        g_atomic_int_add(&p->readers_busy, -1);
+        if (ret == 0) {
+            if (p->quit || p->reader_abort || p->reader_paused ||
+                p->seek_pending) {
+                av_packet_unref(pkt);
+            } else {
+                /* With split inputs the video context only contributes
+                 * pictures; its audio_stream_index belongs to the other
+                 * context and must not be used here. */
+                gboolean is_audio = r->audio_input ||
+                    (!p->audio_fmt_ctx &&
+                     pkt->stream_index == p->audio_stream_index);
+                player_queue_packet_locked(p, pkt, r->audio_input, is_audio);
+            }
+        } else if (ret == AVERROR_EOF && !p->reader_paused &&
+                   !p->seek_pending) {
+            r->eof = TRUE;
+            if (r->audio_input)
+                p->reader_eof_audio = TRUE;
+            else
+                p->reader_eof_video = TRUE;
+        }
+        g_cond_broadcast(&p->read_cond);
+        gboolean quitting = p->quit || p->reader_abort;
+        gboolean paused = p->reader_paused || p->seek_pending;
+        g_mutex_unlock(&p->read_lock);
+
+        if (ret == 0) {
+            r->failures = 0;
+        } else if (ret == AVERROR_EXIT || ret == AVERROR(EAGAIN) ||
+                   ret == AVERROR_EOF) {
+            if (ret == AVERROR(EAGAIN))
+                SDL_Delay(2);
+        } else if (!quitting && !paused) {
+            /* Retry transient CDN/TLS failures before giving up.  The delay
+             * stays interruptible so seeks and stop remain responsive. */
+            r->failures++;
+            if (r->failures > 4) {
+                player_reader_error(p, ret);
+                break;
+            }
+            gint delay_ms = 200 << (r->failures - 1);
+            for (gint waited = 0;
+                 waited < delay_ms && !p->quit && !p->reader_abort;
+                 waited += 20)
+                SDL_Delay(20);
+        }
+    }
+
+done:
+    av_packet_free(&pkt);
+    return NULL;
+}
+
+/* Main thread only, after the decode and reader threads have been joined. */
 static void
 player_close_media(FtPlayer *p)
 {
@@ -91,11 +318,9 @@ player_close_media(FtPlayer *p)
     p->audio_stream_index = -1;
     p->video_width = p->video_height = 0;
     p->duration = 0;
-    p->read_audio_next = FALSE;
-    p->video_eof = FALSE;
-    p->audio_eof = FALSE;
     p->seek_pending = FALSE;
     p->seeking_now = FALSE;
+    player_flush_packets(p);
 
     g_mutex_lock(&p->audio_lock);
     if (p->speed_stream) {
@@ -135,8 +360,14 @@ ft_player_new(void)
     p->audio_out_rate = AUDIO_OUT_RATE;
     p->volume_pct = 100;
     p->speed_pct = 100;
+    p->perf_enabled = g_getenv("OPENLECTURE_PLAYER_STATS") != NULL;
+    p->perf_last_us = g_get_monotonic_time();
+    p->video_packets = g_queue_new();
+    p->audio_packets = g_queue_new();
     g_mutex_init(&p->frame_lock);
     g_mutex_init(&p->audio_lock);
+    g_mutex_init(&p->read_lock);
+    g_cond_init(&p->read_cond);
     return p;
 }
 
@@ -149,8 +380,12 @@ ft_player_free(FtPlayer *p)
     g_clear_pointer(&p->audio_url, g_free);
     g_clear_object(&p->gtk_picture);
     g_clear_object(&p->gtk_texture);
+    g_clear_pointer(&p->video_packets, g_queue_free);
+    g_clear_pointer(&p->audio_packets, g_queue_free);
     g_mutex_clear(&p->frame_lock);
     g_mutex_clear(&p->audio_lock);
+    g_mutex_clear(&p->read_lock);
+    g_cond_clear(&p->read_cond);
     g_free(p);
 }
 
@@ -459,9 +694,12 @@ open_worker(GTask *task, gpointer source, gpointer task_data,
     }
 
     AVBufferRef *hw_device = NULL;
-    if (av_hwdevice_ctx_create(&hw_device, AV_HWDEVICE_TYPE_VAAPI,
-                               NULL, NULL, 0) < 0)
+    if (g_getenv("OPENLECTURE_DISABLE_VAAPI")) {
         hw_device = NULL;
+    } else if (av_hwdevice_ctx_create(&hw_device, AV_HWDEVICE_TYPE_VAAPI,
+                                      NULL, NULL, 0) < 0) {
+        hw_device = NULL;
+    }
 
     gboolean hw_video = FALSE, hw_audio = FALSE;
     gboolean have_video = open_decoder(r->fmt, AVMEDIA_TYPE_VIDEO,
@@ -827,11 +1065,22 @@ ft_player_stop(FtPlayer *p)
     p->load_generation++;
 
     p->quit = TRUE;
+    g_mutex_lock(&p->read_lock);
+    g_cond_broadcast(&p->read_cond);
+    g_mutex_unlock(&p->read_lock);
     if (p->thread) {
         SDL_WaitThread(p->thread, NULL);
         p->thread = NULL;
     }
+    player_join_readers(p);
     p->quit = FALSE;
+
+    g_mutex_lock(&p->read_lock);
+    p->reader_paused = FALSE;
+    p->reader_abort = FALSE;
+    p->read_error = FALSE;
+    g_cond_broadcast(&p->read_cond);
+    g_mutex_unlock(&p->read_lock);
 
     /* Drop a queued frame upload before the buffers are released, or the idle
      * callback would read front_buf after it is freed.  The decode thread is
@@ -852,6 +1101,7 @@ ft_player_stop(FtPlayer *p)
     p->external_clock = 0;
     p->seek_pending = FALSE;
     p->seek_skip_until = 0;
+    p->last_resync_us = 0;
     g_clear_pointer(&p->last_error, g_free);
 }
 
@@ -863,6 +1113,9 @@ ft_player_seek(FtPlayer *p, gdouble seconds)
 
     if (p->duration > 0 && seconds > p->duration)
         seconds = p->duration;
+    if (p->perf_enabled)
+        g_message("PLAYER seek requested  %.2fs  state=%d  pos=%.2fs",
+                  seconds, p->state, ft_player_get_position(p));
 
     /* The decode thread exits at EOF; join it so a seek can start a new one. */
     if (p->state == FT_PLAYER_ENDED && p->thread) {
@@ -878,6 +1131,12 @@ ft_player_seek(FtPlayer *p, gdouble seconds)
     p->audio_clock = seconds;
     p->video_clock = seconds;
     p->external_clock = seconds;
+
+    /* Wake a decode thread waiting for a stalled input, and idle the readers
+     * before the context is repositioned. */
+    g_mutex_lock(&p->read_lock);
+    g_cond_broadcast(&p->read_cond);
+    g_mutex_unlock(&p->read_lock);
 
     if (p->state == FT_PLAYER_ENDED || p->state == FT_PLAYER_IDLE) {
         p->state = FT_PLAYER_PLAYING;
@@ -1012,6 +1271,106 @@ ft_player_is_buffering(FtPlayer *p)
     return p && g_atomic_int_get(&p->await_first_frame) != 0;
 }
 
+/* Optional diagnostics for playback smoothness: OPENLECTURE_PLAYER_STATS=1
+ * prints decoded-frame rate plus decode/convert/texture costs every two
+ * seconds.  Kept out of normal runs so the log stays quiet. */
+static void
+player_perf_report(FtPlayer *p, gboolean force)
+{
+    if (!p || !p->perf_enabled)
+        return;
+
+    gint64 now = g_get_monotonic_time();
+    gint64 elapsed = now - p->perf_last_us;
+    if (!force && elapsed < 2 * G_USEC_PER_SEC)
+        return;
+
+    gdouble seconds = elapsed > 0 ? elapsed / 1e6 : 1.0;
+    gdouble nframes = p->perf_frames > 0 ? (gdouble)p->perf_frames : 1.0;
+    gdouble span_pts = p->perf_last_pts - p->perf_first_pts;
+    gdouble span_wall = (p->perf_last_wall - p->perf_first_wall) / 1e6;
+    gint64 texture_us = g_atomic_int_get(&p->perf_texture_us);
+    gdouble audible = audible_audio_clock(p);
+    gdouble queued_s = p->audio_dev
+        ? (gdouble)SDL_GetQueuedAudioSize(p->audio_dev) /
+          (AUDIO_OUT_RATE * AUDIO_OUT_CH * 2) : 0;
+
+    g_mutex_lock(&p->read_lock);
+    guint vq_pkts = g_queue_get_length(p->video_packets);
+    guint aq_pkts = g_queue_get_length(p->audio_packets);
+    gsize vq_bytes = p->video_packet_bytes;
+    gsize aq_bytes = p->audio_packet_bytes;
+    gboolean veof = p->reader_eof_video;
+    gboolean aeof = p->reader_eof_audio;
+    gint readers_busy = g_atomic_int_get(&p->readers_busy);
+    g_mutex_unlock(&p->read_lock);
+
+    g_message("PLAYER stats  %.1f fps  late %" G_GUINT64_FORMAT
+              "  drops %" G_GUINT64_FORMAT "  coalesced %" G_GUINT64_FORMAT
+              "  span %.2f/%.2f s"
+              "  vpkt %" G_GUINT64_FORMAT "  apkt %" G_GUINT64_FORMAT
+              "  rx %" G_GUINT64_FORMAT "  dec %" G_GUINT64_FORMAT
+              "  rxfail %" G_GUINT64_FORMAT " (err %d)"
+              "  nobuf %" G_GUINT64_FORMAT "  nosws %" G_GUINT64_FORMAT
+              "  skip %" G_GUINT64_FORMAT
+              "  resync %" G_GUINT64_FORMAT
+              "  xferfail %" G_GUINT64_FORMAT
+              " (err %d)"
+              "  decode %.1f/%.1f ms  send %.1f ms  xfer %.1f ms"
+              "  scale %.1f ms  wait %.1f ms  convert %.1f/%.1f ms"
+              "  texture %.1f ms"
+              "  clock a=%.2f q=%.2f ac=%.2f vc=%.2f pos=%.2f"
+              "  vq %u/%.1fMB  aq %u/%.1fKB  eof %d/%d busy %d",
+              p->perf_frames / seconds,
+              p->perf_late_frames, p->perf_late_drops, p->perf_coalesced,
+              span_pts, span_wall,
+              p->perf_video_pkts, p->perf_audio_pkts, p->perf_receive_calls,
+              p->perf_decoded, p->perf_receive_fail, p->perf_last_receive_err,
+              p->perf_no_buffer, p->perf_no_scaler,
+              p->perf_seek_skips, p->perf_resyncs,
+              p->perf_transfer_fail, p->perf_last_transfer_err,
+              p->perf_decode_us / (1000.0 * nframes),
+              p->perf_max_decode_us / 1000.0,
+              p->perf_send_us / (1000.0 * nframes),
+              p->perf_xfer_us / (1000.0 * nframes),
+              p->perf_scale_us / (1000.0 * nframes),
+              p->perf_wait_us / (1000.0 * nframes),
+              p->perf_convert_us / (1000.0 * nframes),
+              p->perf_max_convert_us / 1000.0,
+              texture_us / (1000.0 * nframes),
+              audible, queued_s, p->audio_clock, p->video_clock,
+              ft_player_get_position(p),
+              vq_pkts, vq_bytes / (1024.0 * 1024.0),
+              aq_pkts, aq_bytes / 1024.0, veof, aeof, readers_busy);
+
+    p->perf_last_us = now;
+    p->perf_first_wall = 0;
+    p->perf_last_wall = 0;
+    p->perf_frames = 0;
+    p->perf_video_pkts = 0;
+    p->perf_audio_pkts = 0;
+    p->perf_receive_calls = 0;
+    p->perf_decoded = 0;
+    p->perf_receive_fail = 0;
+    p->perf_no_buffer = 0;
+    p->perf_no_scaler = 0;
+    p->perf_seek_skips = 0;
+    p->perf_transfer_fail = 0;
+    p->perf_late_frames = 0;
+    p->perf_late_drops = 0;
+    p->perf_coalesced = 0;
+    p->perf_resyncs = 0;
+    p->perf_decode_us = 0;
+    p->perf_send_us = 0;
+    p->perf_wait_us = 0;
+    p->perf_xfer_us = 0;
+    p->perf_scale_us = 0;
+    p->perf_convert_us = 0;
+    p->perf_max_decode_us = 0;
+    p->perf_max_convert_us = 0;
+    g_atomic_int_set(&p->perf_texture_us, 0);
+}
+
 static gboolean
 push_frame_idle(gpointer user_data)
 {
@@ -1019,6 +1378,8 @@ push_frame_idle(gpointer user_data)
     guint8 *snapshot = NULL;
     gsize size = 0;
     gint stride = 0, w = 0, h = 0;
+
+    gint64 started = g_get_monotonic_time();
 
     g_mutex_lock(&p->frame_lock);
     p->frame_idle_id = 0;
@@ -1050,6 +1411,10 @@ push_frame_idle(gpointer user_data)
         g_free(snapshot);
     }
 
+    if (p->perf_enabled)
+        g_atomic_int_add(&p->perf_texture_us,
+                         (gint)(g_get_monotonic_time() - started));
+
     /* First picture after load/seek is on screen: let the soundtrack start.
      * Running on the main thread means the texture is already committed. */
     if (g_atomic_int_compare_and_exchange(&p->await_first_frame, 1, 0) &&
@@ -1072,6 +1437,8 @@ publish_video_frame(FtPlayer *p)
         if (!p->frame_posted) {
             p->frame_posted = TRUE;
             post = TRUE;
+        } else if (p->perf_enabled) {
+            p->perf_coalesced++;
         }
     }
     g_mutex_unlock(&p->frame_lock);
@@ -1092,6 +1459,21 @@ do_seek(FtPlayer *p)
 {
     gdouble target = p->seek_target;
     int64_t ts = (int64_t)(target * AV_TIME_BASE);
+    if (p->perf_enabled)
+        g_message("PLAYER seek  target %.2fs", target);
+
+    /* Stop the readers and wait for any in-flight av_read_frame() to leave.
+     * seek_pending also makes the AVIO interrupt callback abort a network
+     * read, so the wait ends at the next FFmpeg I/O check. */
+    g_mutex_lock(&p->read_lock);
+    p->reader_paused = TRUE;
+    g_cond_broadcast(&p->read_cond);
+    while (g_atomic_int_get(&p->readers_busy) > 0)
+        g_cond_wait(&p->read_cond, &p->read_lock);
+    g_mutex_unlock(&p->read_lock);
+
+    /* Packets buffered before the seek belong to the old position. */
+    player_flush_packets(p);
 
     /* Allow the seek itself to run even though seek_pending is still set. */
     p->seeking_now = TRUE;
@@ -1119,16 +1501,18 @@ do_seek(FtPlayer *p)
     g_atomic_int_set(&p->await_first_frame,
                      p->video_stream_index >= 0 ? 1 : 0);
 
-    p->video_eof = FALSE;
-    p->audio_eof = FALSE;
-    p->read_audio_next = FALSE;
     p->audio_clock = target;
     p->video_clock = target;
     p->external_clock = target;
     p->seek_skip_until = target;
     p->sync_start_us = g_get_monotonic_time();
     p->sync_start_pts = target;
+
+    g_mutex_lock(&p->read_lock);
     p->seek_pending = FALSE;
+    p->reader_paused = FALSE;
+    g_cond_broadcast(&p->read_cond);
+    g_mutex_unlock(&p->read_lock);
 }
 
 /* Pace a video frame against the audible audio clock (or wall clock). */
@@ -1137,7 +1521,7 @@ wait_for_frame_pts(FtPlayer *p, gdouble pts)
 {
     gint guard = 0;
     while (!p->quit && !p->seek_pending &&
-           p->state == FT_PLAYER_PLAYING && guard++ < 500) {
+           p->state == FT_PLAYER_PLAYING && guard++ < 2000) {
         gdouble audible = audible_audio_clock(p);
         if (audible >= 0) {
             if (pts <= audible + 0.02)
@@ -1147,7 +1531,9 @@ wait_for_frame_pts(FtPlayer *p, gdouble pts)
             if (p->sync_start_pts + elapsed >= pts - 0.005)
                 return;
         }
-        SDL_Delay(4);
+        /* 1 ms polling keeps 60 fps frame delivery within half a frame of
+         * its due time; the old 4 ms sleep added visible timing jitter. */
+        SDL_Delay(1);
     }
 }
 
@@ -1160,24 +1546,42 @@ receive_video_frame(FtPlayer *p)
     if (p->quit || p->seek_pending)
         return FALSE;
 
-    if (avcodec_receive_frame(p->video_dec_ctx, p->frame) < 0)
+    if (p->perf_enabled)
+        p->perf_receive_calls++;
+
+    gint64 t0 = g_get_monotonic_time();
+    int rx = avcodec_receive_frame(p->video_dec_ctx, p->frame);
+    if (rx < 0) {
+        if (p->perf_enabled) {
+            p->perf_receive_fail++;
+            p->perf_last_receive_err = rx;
+        }
         return FALSE;
+    }
+    if (p->perf_enabled)
+        p->perf_decoded++;
+    gint64 t1 = g_get_monotonic_time();
 
     AVStream *st = p->fmt_ctx->streams[p->video_stream_index];
     gdouble pts = (gdouble)p->frame->best_effort_timestamp *
                   av_q2d(st->time_base);
 
     if (pts + 0.05 < p->seek_skip_until) {
+        if (p->perf_enabled)
+            p->perf_seek_skips++;
         av_frame_unref(p->frame);
         return TRUE;
     }
 
     wait_for_frame_pts(p, pts);
+    gint64 t2 = g_get_monotonic_time();
 
     gdouble audible = audible_audio_clock(p);
     if (audible >= 0 && pts + 0.5 < audible) {
         /* More than half a second behind: drop the frame and let the decoder
          * catch up instead of replaying a backlog after a network hiccup. */
+        if (p->perf_enabled)
+            p->perf_late_drops++;
         av_frame_unref(p->frame);
         return TRUE;
     }
@@ -1188,8 +1592,21 @@ receive_video_frame(FtPlayer *p)
             p->rgb_frame = av_frame_alloc();
         if (p->rgb_frame)
             av_frame_unref(p->rgb_frame);
-        if (!p->rgb_frame ||
-            av_hwframe_transfer_data(p->rgb_frame, p->frame, 0) < 0) {
+        int xfer = p->rgb_frame
+            ? av_hwframe_transfer_data(p->rgb_frame, p->frame, 0)
+            : AVERROR(ENOMEM);
+        if (p->perf_enabled)
+            p->perf_xfer_us += g_get_monotonic_time() - t2;
+        if (xfer < 0) {
+            if (p->perf_enabled) {
+                p->perf_transfer_fail++;
+                p->perf_last_transfer_err = xfer;
+                if (p->perf_transfer_fail == 1) {
+                    gchar errbuf[AV_ERROR_MAX_STRING_SIZE] = { 0 };
+                    av_strerror(xfer, errbuf, sizeof(errbuf));
+                    g_message("PLAYER hwframe transfer failed: %s", errbuf);
+                }
+            }
             av_frame_unref(p->frame);
             return TRUE;
         }
@@ -1205,13 +1622,65 @@ receive_video_frame(FtPlayer *p)
             SWS_FAST_BILINEAR, NULL, NULL, NULL);
     }
 
+    if (p->perf_enabled && !p->perf_logged_frame) {
+        p->perf_logged_frame = TRUE;
+        g_message("PLAYER frame  src %dx%d fmt=%d  dst %dx%d  buffer=%p"
+                  "  scaler=%p",
+                  src->width, src->height, src->format,
+                  p->video_width, p->video_height,
+                  (void *)p->back_buf, (void *)p->sws_ctx);
+    }
+
+    if (!p->back_buf) {
+        if (p->perf_enabled)
+            p->perf_no_buffer++;
+        av_frame_unref(p->frame);
+        if (p->rgb_frame)
+            av_frame_unref(p->rgb_frame);
+        return TRUE;
+    }
+    if (!p->sws_ctx) {
+        if (p->perf_enabled)
+            p->perf_no_scaler++;
+        av_frame_unref(p->frame);
+        if (p->rgb_frame)
+            av_frame_unref(p->rgb_frame);
+        return TRUE;
+    }
+
     if (p->back_buf && p->sws_ctx) {
         uint8_t *dst[4] = { p->back_buf, NULL, NULL, NULL };
         int dst_linesize[4] = { p->frame_stride, 0, 0, 0 };
+        gint64 scale_start = g_get_monotonic_time();
         sws_scale(p->sws_ctx,
                   (const uint8_t * const *)src->data,
                   src->linesize, 0, src->height,
                   dst, dst_linesize);
+        gint64 t3 = g_get_monotonic_time();
+        if (p->perf_enabled)
+            p->perf_scale_us += t3 - scale_start;
+        if (p->perf_enabled) {
+            gint64 decode_us = t1 - t0;
+            gint64 wait_us = t2 - t1;
+            gint64 convert_us = t3 - t2;
+            p->perf_decode_us += decode_us;
+            p->perf_wait_us += wait_us;
+            p->perf_convert_us += convert_us;
+            if (decode_us > p->perf_max_decode_us)
+                p->perf_max_decode_us = decode_us;
+            if (convert_us > p->perf_max_convert_us)
+                p->perf_max_convert_us = convert_us;
+            p->perf_frames++;
+            if (p->perf_first_wall == 0) {
+                p->perf_first_wall = t3;
+                p->perf_first_pts = pts;
+            }
+            p->perf_last_wall = t3;
+            p->perf_last_pts = pts;
+            gdouble lateness = audible >= 0 ? audible - pts : 0;
+            if (lateness > 0.05)
+                p->perf_late_frames++;
+        }
         p->video_clock = pts;
         p->external_clock = pts;
         publish_video_frame(p);
@@ -1234,7 +1703,10 @@ decode_video_packet(FtPlayer *p, AVPacket *pkt)
     for (;;) {
         if (p->quit || p->seek_pending)
             return;
+        gint64 ts = g_get_monotonic_time();
         int ret = avcodec_send_packet(p->video_dec_ctx, pkt);
+        if (p->perf_enabled)
+            p->perf_send_us += g_get_monotonic_time() - ts;
         if (ret == AVERROR(EAGAIN)) {
             if (!receive_video_frame(p) || ++guard > 16)
                 return;
@@ -1332,9 +1804,11 @@ receive_audio_frame(FtPlayer *p, AVFormatContext *ctx)
                         ((gint32)samples[i] * volume) / 100);
             }
 
-            /* Three seconds of queued audio absorbs bitrate spikes and short
-             * decode stalls without delaying the first frame. */
-            gsize cushion = (AUDIO_OUT_RATE * AUDIO_OUT_CH * 2) * 3;
+            /* A short decoded-audio cushion absorbs bitrate spikes and decode
+             * stalls without letting audio run seconds ahead of the picture;
+             * the compressed read-ahead queue still covers network stalls. */
+            gsize cushion = (gsize)(AUDIO_OUT_RATE * AUDIO_OUT_CH * 2 *
+                                    AUDIO_MAX_CUSHION);
             gboolean queued = FALSE;
             if (g_atomic_int_get(&p->await_first_frame)) {
                 /* The device is paused until the first picture shows, so the
@@ -1385,68 +1859,85 @@ decode_audio_packet(FtPlayer *p, AVFormatContext *ctx, AVPacket *pkt)
 }
 
 /*
- * With split inputs, audio is prioritised whenever its SDL queue drops below
- * half a second, otherwise the inputs alternate.  This keeps sound ahead of the
- * picture without starving video demuxing, and lets each side reach EOF on its
- * own since the container durations can differ.
+ * Take the next compressed packet from the read-ahead queues.  For split
+ * inputs, audio is preferred whenever the SDL queue falls below half a
+ * second; otherwise video is preferred, and whichever queue has data is used
+ * when the other is empty so a stalled input cannot deadlock playback.
  */
 static int
-player_read_next(FtPlayer *p, AVPacket **out_pkt, AVFormatContext **out_ctx)
+player_read_next(FtPlayer *p, FtQueuedPacket **out_qp)
 {
-    if (!p->audio_fmt_ctx) {
-        *out_pkt = p->packet;
-        *out_ctx = p->fmt_ctx;
-        int ret = av_read_frame(p->fmt_ctx, p->packet);
-        if (ret == AVERROR_EXIT && (p->seek_pending || p->quit))
+    *out_qp = NULL;
+
+    g_mutex_lock(&p->read_lock);
+    for (;;) {
+        if (p->quit || p->reader_abort) {
+            g_mutex_unlock(&p->read_lock);
+            return AVERROR_EXIT;
+        }
+        if (p->seek_pending) {
+            g_mutex_unlock(&p->read_lock);
             return AVERROR(EAGAIN);
-        return ret;
+        }
+
+        if (!p->audio_fmt_ctx) {
+            if (!g_queue_is_empty(p->video_packets)) {
+                *out_qp = player_take_packet_locked(p, FALSE);
+                g_mutex_unlock(&p->read_lock);
+                return 0;
+            }
+            if (p->reader_eof_video) {
+                g_mutex_unlock(&p->read_lock);
+                return AVERROR_EOF;
+            }
+        } else {
+            gboolean have_video = !g_queue_is_empty(p->video_packets);
+            gboolean have_audio = !g_queue_is_empty(p->audio_packets);
+
+            if (!have_video && !have_audio &&
+                p->reader_eof_video && p->reader_eof_audio) {
+                g_mutex_unlock(&p->read_lock);
+                return AVERROR_EOF;
+            }
+
+            gboolean want_audio =
+                audio_cushion_seconds(p) < AUDIO_TARGET_CUSHION;
+            if (want_audio && have_audio)
+                *out_qp = player_take_packet_locked(p, TRUE);
+            else if (have_video)
+                *out_qp = player_take_packet_locked(p, FALSE);
+            else if (have_audio)
+                *out_qp = player_take_packet_locked(p, TRUE);
+
+            if (*out_qp) {
+                g_mutex_unlock(&p->read_lock);
+                return 0;
+            }
+        }
+
+        g_cond_wait(&p->read_cond, &p->read_lock);
     }
+}
 
-    if (p->video_eof && p->audio_eof)
-        return AVERROR_EOF;
-
-    gboolean take_audio;
-    if (p->video_eof) {
-        take_audio = TRUE;
-    } else if (p->audio_eof) {
-        take_audio = FALSE;
-    } else {
-        guint queued = (p->audio_opened && p->audio_dev)
-            ? SDL_GetQueuedAudioSize(p->audio_dev) : 0;
-        gdouble cushion = (gdouble)queued /
-            (gdouble)(AUDIO_OUT_RATE * AUDIO_OUT_CH * 2);
-        take_audio = p->read_audio_next || cushion < 0.5;
-    }
-    p->read_audio_next = !take_audio;
-
-    if (take_audio) {
-        *out_pkt = p->audio_packet;
-        *out_ctx = p->audio_fmt_ctx;
-        int ret = av_read_frame(p->audio_fmt_ctx, p->audio_packet);
-        if (ret == AVERROR_EXIT && (p->seek_pending || p->quit))
-            return AVERROR(EAGAIN);
-        if (ret == AVERROR_EOF)
-            p->audio_eof = TRUE;
-        return ret;
-    }
-
-    *out_pkt = p->packet;
-    *out_ctx = p->fmt_ctx;
-    int ret = av_read_frame(p->fmt_ctx, p->packet);
-    if (ret == AVERROR_EXIT && (p->seek_pending || p->quit))
-        return AVERROR(EAGAIN);
-    if (ret == AVERROR_EOF)
-        p->video_eof = TRUE;
-    return ret;
+static gdouble
+video_packet_pts(FtPlayer *p, const AVPacket *pkt)
+{
+    if (!p || !pkt || p->video_stream_index < 0 || !p->fmt_ctx)
+        return -1;
+    int64_t ts = pkt->pts != AV_NOPTS_VALUE ? pkt->pts : pkt->dts;
+    if (ts == AV_NOPTS_VALUE)
+        return -1;
+    return (gdouble)ts *
+           av_q2d(p->fmt_ctx->streams[p->video_stream_index]->time_base);
 }
 
 static int
 decode_thread_fn(void *user_data)
 {
     FtPlayer *p = user_data;
-    gint read_failures = 0;
 
     while (!p->quit) {
+        player_perf_report(p, FALSE);
         if (p->seek_pending) {
             do_seek(p);
             continue;
@@ -1461,51 +1952,33 @@ decode_thread_fn(void *user_data)
             continue;
         }
 
-        /* Media is only torn down after this thread is joined, but never call
-         * av_read_frame() without an open input and packet. */
-        if (!p->fmt_ctx || !p->packet ||
-            (p->audio_fmt_ctx && !p->audio_packet)) {
+        /* Media is only torn down after this thread is joined. */
+        if (!p->fmt_ctx || !p->packet) {
             SDL_Delay(10);
             continue;
         }
 
-        AVPacket *pkt = NULL;
-        AVFormatContext *pkt_ctx = NULL;
-        int ret = player_read_next(p, &pkt, &pkt_ctx);
+        FtQueuedPacket *qp = NULL;
+        int ret = player_read_next(p, &qp);
         if (ret == AVERROR(EAGAIN)) {
-            read_failures = 0;
-            SDL_Delay(2);
+            SDL_Delay(1);
             continue;
         }
         if (ret == AVERROR_EOF) {
-            if (!p->audio_fmt_ctx ||
-                (p->video_eof && p->audio_eof)) {
-                p->state = FT_PLAYER_ENDED;
-                p->external_clock = p->duration > 0
-                    ? p->duration : p->video_clock;
+            p->state = FT_PLAYER_ENDED;
+            p->external_clock = p->duration > 0
+                ? p->duration : p->video_clock;
+            break;
+        }
+        if (ret == AVERROR_EXIT) {
+            if (p->reader_abort) {
+                p->state = FT_PLAYER_ERROR;
                 break;
             }
-            /* One input hit EOF first; keep draining the other. */
-            SDL_Delay(5);
+            SDL_Delay(2);
             continue;
         }
         if (ret < 0) {
-            /* A high-bitrate stream may hit a temporary CDN or TLS stall even
-             * before either input reports EOF.  Retry with a short backoff
-             * instead of treating the glitch as the end of the video. */
-            if (read_failures < 3) {
-                gchar errbuf[AV_ERROR_MAX_STRING_SIZE] = { 0 };
-                av_strerror(ret, errbuf, sizeof(errbuf));
-                g_message("stream read failed (%s); retrying", errbuf);
-                read_failures++;
-                gint delay_ms = 250 * (1 << (read_failures - 1));
-                for (gint waited = 0;
-                     waited < delay_ms && !p->quit && !p->seek_pending;
-                     waited += 20)
-                    SDL_Delay(20);
-                continue;
-            }
-
             gchar errbuf[AV_ERROR_MAX_STRING_SIZE] = { 0 };
             av_strerror(ret, errbuf, sizeof(errbuf));
             g_free(p->last_error);
@@ -1514,26 +1987,51 @@ decode_thread_fn(void *user_data)
             p->state = FT_PLAYER_ERROR;
             break;
         }
-        read_failures = 0;
 
-        if (pkt_ctx == p->fmt_ctx &&
+        AVPacket *pkt = qp->pkt;
+        AVFormatContext *pkt_ctx = p->audio_fmt_ctx
+            ? (qp->is_audio ? p->audio_fmt_ctx : p->fmt_ctx)
+            : p->fmt_ctx;
+
+        if (!qp->is_audio &&
             pkt->stream_index == p->video_stream_index &&
             p->video_dec_ctx) {
+            gdouble vpts = video_packet_pts(p, pkt);
+            gdouble audible = audible_audio_clock(p);
+            gint64 now = g_get_monotonic_time();
+
+            /* A stalled video input leaves its read-ahead queue behind the
+             * audible position.  Jump to the audio clock instead of decoding
+             * a backlog that would keep the picture frozen for seconds. */
+            if (vpts >= 0 && audible >= 0 &&
+                vpts + VIDEO_RESYNC_LAG < audible &&
+                now - p->last_resync_us > VIDEO_RESYNC_MIN_US) {
+                p->last_resync_us = now;
+                p->perf_resyncs++;
+                g_message("PLAYER resync  video %.2fs behind audio, seeking "
+                          "to %.2fs", audible - vpts, audible);
+                queued_packet_free(qp);
+                ft_player_seek(p, audible);
+                continue;
+            }
+
+            if (p->perf_enabled)
+                p->perf_video_pkts++;
             decode_video_packet(p, pkt);
-        } else if (pkt_ctx == (p->audio_fmt_ctx ? p->audio_fmt_ctx
-                                                : p->fmt_ctx) &&
-                   pkt->stream_index == p->audio_stream_index &&
-                   p->audio_dec_ctx) {
+        } else if (qp->is_audio && p->audio_dec_ctx) {
+            if (p->perf_enabled)
+                p->perf_audio_pkts++;
             decode_audio_packet(p, pkt_ctx, pkt);
         }
 
-        av_packet_unref(pkt);
+        queued_packet_free(qp);
     }
 
     if (p->packet)
         av_packet_unref(p->packet);
     if (p->audio_packet)
         av_packet_unref(p->audio_packet);
+    player_perf_report(p, TRUE);
     return 0;
 }
 
@@ -1542,6 +2040,49 @@ ft_player_decode_thread(gpointer user_data)
 {
     decode_thread_fn(user_data);
     return NULL;
+}
+
+static void
+player_join_readers(FtPlayer *p)
+{
+    if (p->reader_video_thread) {
+        g_thread_join(p->reader_video_thread);
+        p->reader_video_thread = NULL;
+    }
+    if (p->reader_audio_thread) {
+        g_thread_join(p->reader_audio_thread);
+        p->reader_audio_thread = NULL;
+    }
+    g_clear_pointer(&p->reader_video, g_free);
+    g_clear_pointer(&p->reader_audio, g_free);
+}
+
+static gboolean
+player_start_readers(FtPlayer *p)
+{
+    if (p->reader_video_thread)
+        return TRUE;
+    if (!p->fmt_ctx)
+        return FALSE;
+
+    p->reader_video = g_new0(FtReader, 1);
+    p->reader_video->player = p;
+    p->reader_video->ctx = p->fmt_ctx;
+    p->reader_video->audio_input = FALSE;
+    p->reader_video_thread = g_thread_new("openlecture-read-video",
+                                           reader_thread_fn,
+                                           p->reader_video);
+
+    if (p->audio_fmt_ctx) {
+        p->reader_audio = g_new0(FtReader, 1);
+        p->reader_audio->player = p;
+        p->reader_audio->ctx = p->audio_fmt_ctx;
+        p->reader_audio->audio_input = TRUE;
+        p->reader_audio_thread = g_thread_new("openlecture-read-audio",
+                                              reader_thread_fn,
+                                              p->reader_audio);
+    }
+    return TRUE;
 }
 
 gboolean
@@ -1557,6 +2098,11 @@ ft_player_start_decode(FtPlayer *p)
     p->quit = FALSE;
     p->sync_start_us = g_get_monotonic_time();
     p->sync_start_pts = p->external_clock > 0 ? p->external_clock : 0;
+
+    /* Readers start first so the decode thread never waits on an empty queue
+     * during normal startup. */
+    if (!player_start_readers(p))
+        return FALSE;
 
     p->thread = SDL_CreateThread(decode_thread_fn, "openlecture-decode", p);
     if (!p->thread) {

@@ -471,7 +471,12 @@ thumb_job_done(GObject *source, GAsyncResult *res, gpointer user_data)
         const gchar *current = g_object_get_data(G_OBJECT(job->picture),
                                                  "ft-thumb-token");
         if (g_strcmp0(current, job->token) == 0) {
+            /* GdkPixbuf upload is deprecated in GTK 4.20, but there is no
+             * equivalent for already-decoded thumbnail pixels.  Keep the
+             * compatibility path (and stay warning-free on newer GTK). */
+            G_GNUC_BEGIN_IGNORE_DEPRECATIONS
             GdkTexture *texture = gdk_texture_new_for_pixbuf(job->pixbuf);
+            G_GNUC_END_IGNORE_DEPRECATIONS
             GdkPaintable *scaled =
                 ft_thumb_fixed_paintable_new(GDK_PAINTABLE(texture));
             gtk_picture_set_paintable(GTK_PICTURE(job->picture), scaled);

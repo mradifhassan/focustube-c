@@ -15,6 +15,7 @@
 #include "app.h"
 #include "player.h"
 #include "api.h"
+#include "storage.h"
 #include "ui/widgets/seekbar.h"
 #include "ui/widgets/video_card.h"
 #include "ui/widgets/avatar.h"
@@ -278,6 +279,70 @@ check(Smoke *s, const gchar *label, gboolean ok)
         s->failures++;
     g_print("SMOKE %s  %s\n", ok ? "PASS" : "FAIL", label);
     return ok;
+}
+
+/* Exercise the history store used by Continue Watching without touching the
+ * user's real configuration. */
+static void
+smoke_history_storage_roundtrip(Smoke *s)
+{
+    gchar *dir = g_dir_make_tmp("openlecture-smoke-XXXXXX", NULL);
+    gchar *path = dir ? g_build_filename(dir, "openlecture.ini", NULL) : NULL;
+    FtStorage storage;
+    gboolean opened = path && ft_storage_open(path, &storage);
+    check(s, "history storage opens in a temporary config", opened);
+
+    if (opened) {
+        FtHistoryItem *older = ft_history_item_new();
+        older->video_id = g_strdup("older-video");
+        older->title = g_strdup("Older video");
+        older->position = 42;
+        older->duration = 100;
+        older->updated_at = 100;
+
+        FtHistoryItem *newer = ft_history_item_new();
+        newer->video_id = g_strdup("newer-video");
+        newer->title = g_strdup("Newer video");
+        newer->position = 7;
+        newer->duration = 200;
+        newer->updated_at = 200;
+
+        ft_storage_save_history(&storage, older);
+        ft_storage_save_history(&storage, newer);
+
+        GList *items = ft_storage_load_history(&storage);
+        check(s, "history is ordered newest first",
+              g_list_length(items) == 2 &&
+              g_strcmp0(((FtHistoryItem *)items->data)->video_id,
+                        "newer-video") == 0);
+        g_list_free_full(items, (GDestroyNotify)ft_history_item_free);
+
+        check(s, "a single history entry can be removed",
+              ft_storage_remove_history(&storage, "older-video"));
+        check(s, "removed history entry no longer loads",
+              ft_storage_load_history_item(&storage, "older-video") == NULL);
+        check(s, "removing an absent history entry reports false",
+              !ft_storage_remove_history(&storage, "older-video"));
+
+        check(s, "all history can be cleared",
+              ft_storage_clear_history(&storage));
+        items = ft_storage_load_history(&storage);
+        check(s, "cleared history is empty", items == NULL);
+        g_list_free_full(items, (GDestroyNotify)ft_history_item_free);
+
+        ft_storage_close(&storage);
+        ft_history_item_free(older);
+        ft_history_item_free(newer);
+    }
+
+    if (path) {
+        g_remove(path);
+        g_free(path);
+    }
+    if (dir) {
+        g_rmdir(dir);
+        g_free(dir);
+    }
 }
 
 static const gchar *
@@ -567,6 +632,25 @@ step_cb(gpointer user_data)
         /* Retained home page + incremental data arrival */
         s->home_page = app->view_pages[FT_VIEW_HOME];
         check(s, "home page created", s->home_page != NULL);
+
+        /* The logo and icon set are compiled into the executable so a
+         * portable copy still shows the right icon in the launcher. */
+        GError *res_err = NULL;
+        GBytes *logo = g_resources_lookup_data(
+            "/org/openlecture/openlecture-logo.png",
+            G_RESOURCE_LOOKUP_FLAGS_NONE, &res_err);
+        check(s, "logo is embedded in the binary",
+              logo != NULL && g_bytes_get_size(logo) > 1024);
+        g_clear_error(&res_err);
+        g_clear_pointer(&logo, g_bytes_unref);
+
+        GtkIconTheme *icon_theme =
+            gtk_icon_theme_get_for_display(gdk_display_get_default());
+        check(s, "embedded icon is visible to the icon theme",
+              icon_theme && gtk_icon_theme_has_icon(icon_theme,
+                                                    "openlecture"));
+
+        smoke_history_storage_roundtrip(s);
         check(s, "home is the visible page",
               g_strcmp0(visible_page(app), "home") == 0);
 
@@ -686,12 +770,13 @@ step_cb(gpointer user_data)
 
         /* A 960x540 texture must not make the picture report a 960 px natural
          * width. */
-        GdkPixbuf *big_pixbuf =
-            gdk_pixbuf_new(GDK_COLORSPACE_RGB, FALSE, 8, 960, 540);
-        if (big_pixbuf)
-            gdk_pixbuf_fill(big_pixbuf, 0x1f1f1fff);
-        GdkTexture *big_texture = big_pixbuf
-            ? gdk_texture_new_for_pixbuf(big_pixbuf) : NULL;
+        gsize big_stride = 960 * 4;
+        gsize big_size = big_stride * 540;
+        guint8 *big_pixels = g_malloc0(big_size);
+        GBytes *big_bytes = g_bytes_new_take(big_pixels, big_size);
+        GdkTexture *big_texture = gdk_memory_texture_new(
+            960, 540, GDK_MEMORY_R8G8B8A8, big_bytes, big_stride);
+        g_bytes_unref(big_bytes);
         GdkPaintable *wrapped = big_texture
             ? ft_thumb_fixed_paintable_new(GDK_PAINTABLE(big_texture)) : NULL;
         gint wrap_w = wrapped
@@ -720,7 +805,6 @@ step_cb(gpointer user_data)
         }
         g_clear_object(&wrapped);
         g_clear_object(&big_texture);
-        g_clear_object(&big_pixbuf);
 
         /* Dubbed tracks can tie with the original on codec and bitrate; the
          * parser must still pick the original audio. */
@@ -794,6 +878,128 @@ step_cb(gpointer user_data)
                         "https://example.com/bn.m4a") == 0);
         ft_stream_quality_set_free(audio_set);
         json_object_put(root);
+
+        /* Codec preference: H.264 is hardware-decodable everywhere; VP9 is
+         * next, and AV1 must not win a rung when either alternative exists. */
+        json_object *codec_root = json_object_new_object();
+        json_object *codec_formats = json_object_new_array();
+
+        json_object *h264 = json_object_new_object();
+        json_object_object_add(h264, "url",
+            json_object_new_string("https://example.com/h264-1080.mp4"));
+        json_object_object_add(h264, "vcodec",
+            json_object_new_string("avc1.640028"));
+        json_object_object_add(h264, "acodec", json_object_new_string("none"));
+        json_object_object_add(h264, "ext", json_object_new_string("mp4"));
+        json_object_object_add(h264, "height", json_object_new_int(1080));
+        json_object_object_add(h264, "fps", json_object_new_int(30));
+        json_object_array_add(codec_formats, h264);
+
+        json_object *vp9 = json_object_new_object();
+        json_object_object_add(vp9, "url",
+            json_object_new_string("https://example.com/vp9-1080.webm"));
+        json_object_object_add(vp9, "vcodec", json_object_new_string("vp9"));
+        json_object_object_add(vp9, "acodec", json_object_new_string("none"));
+        json_object_object_add(vp9, "ext", json_object_new_string("webm"));
+        json_object_object_add(vp9, "height", json_object_new_int(1080));
+        json_object_object_add(vp9, "fps", json_object_new_int(60));
+        json_object_array_add(codec_formats, vp9);
+
+        json_object *av1 = json_object_new_object();
+        json_object_object_add(av1, "url",
+            json_object_new_string("https://example.com/av1-1080.mp4"));
+        json_object_object_add(av1, "vcodec",
+            json_object_new_string("av01.0.08M.08"));
+        json_object_object_add(av1, "acodec", json_object_new_string("none"));
+        json_object_object_add(av1, "ext", json_object_new_string("mp4"));
+        json_object_object_add(av1, "height", json_object_new_int(1080));
+        json_object_object_add(av1, "fps", json_object_new_int(60));
+        json_object_array_add(codec_formats, av1);
+
+        json_object *codec_audio = json_object_new_object();
+        json_object_object_add(codec_audio, "url",
+            json_object_new_string("https://example.com/codec.m4a"));
+        json_object_object_add(codec_audio, "vcodec",
+            json_object_new_string("none"));
+        json_object_object_add(codec_audio, "acodec",
+            json_object_new_string("mp4a.40.2"));
+        json_object_object_add(codec_audio, "ext",
+            json_object_new_string("m4a"));
+        json_object_object_add(codec_audio, "abr", json_object_new_int(129));
+        json_object_array_add(codec_formats, codec_audio);
+
+        json_object_object_add(codec_root, "formats", codec_formats);
+        FtStreamQualitySet *codec_set =
+            ft_api_parse_stream_qualities(codec_root);
+        const FtStreamQuality *codec_1080 =
+            ft_stream_quality_set_find(codec_set, 1080);
+        check(s, "resolver prefers H.264 over VP9 and AV1 at 1080p",
+              codec_1080 && !codec_1080->muxed &&
+              g_strcmp0(codec_1080->video_url,
+                        "https://example.com/h264-1080.mp4") == 0);
+        ft_stream_quality_set_free(codec_set);
+        json_object_put(codec_root);
+
+        /* Without an H.264 rung, VP9 must still beat AV1. */
+        json_object *vp9_root = json_object_new_object();
+        json_object *vp9_formats = json_object_new_array();
+        json_object *vp9_v = json_object_new_object();
+        json_object_object_add(vp9_v, "url",
+            json_object_new_string("https://example.com/only-vp9.webm"));
+        json_object_object_add(vp9_v, "vcodec", json_object_new_string("vp9"));
+        json_object_object_add(vp9_v, "acodec", json_object_new_string("none"));
+        json_object_object_add(vp9_v, "height", json_object_new_int(1080));
+        json_object_object_add(vp9_v, "fps", json_object_new_int(60));
+        json_object_array_add(vp9_formats, vp9_v);
+        json_object *av1_v = json_object_new_object();
+        json_object_object_add(av1_v, "url",
+            json_object_new_string("https://example.com/only-av1.mp4"));
+        json_object_object_add(av1_v, "vcodec",
+            json_object_new_string("av01.0.08M.08"));
+        json_object_object_add(av1_v, "acodec", json_object_new_string("none"));
+        json_object_object_add(av1_v, "height", json_object_new_int(1080));
+        json_object_object_add(av1_v, "fps", json_object_new_int(60));
+        json_object_array_add(vp9_formats, av1_v);
+        json_object_object_add(vp9_root, "formats", vp9_formats);
+        FtStreamQualitySet *vp9_set =
+            ft_api_parse_stream_qualities(vp9_root);
+        const FtStreamQuality *vp9_1080 =
+            ft_stream_quality_set_find(vp9_set, 1080);
+        check(s, "resolver falls back to VP9 instead of AV1",
+              vp9_1080 && !vp9_1080->muxed &&
+              g_strcmp0(vp9_1080->video_url,
+                        "https://example.com/only-vp9.webm") == 0);
+        ft_stream_quality_set_free(vp9_set);
+        json_object_put(vp9_root);
+
+        /* The Invidious parser uses mime types instead of vcodec names. */
+        json_object *inv_root = json_object_new_object();
+        json_object *inv_formats = json_object_new_array();
+        json_object *inv_vp9 = json_object_new_object();
+        json_object_object_add(inv_vp9, "url",
+            json_object_new_string("https://example.com/inv-vp9.webm"));
+        json_object_object_add(inv_vp9, "type",
+            json_object_new_string("video/webm; codecs=\"vp9\""));
+        json_object_object_add(inv_vp9, "height", json_object_new_int(1080));
+        json_object_array_add(inv_formats, inv_vp9);
+        json_object *inv_av1 = json_object_new_object();
+        json_object_object_add(inv_av1, "url",
+            json_object_new_string("https://example.com/inv-av1.mp4"));
+        json_object_object_add(inv_av1, "type",
+            json_object_new_string("video/mp4; codecs=\"av01.0.08M.08\""));
+        json_object_object_add(inv_av1, "height", json_object_new_int(1080));
+        json_object_array_add(inv_formats, inv_av1);
+        json_object_object_add(inv_root, "adaptiveFormats", inv_formats);
+        FtStreamQualitySet *inv_set =
+            ft_api_parse_stream_qualities(inv_root);
+        const FtStreamQuality *inv_1080 =
+            ft_stream_quality_set_find(inv_set, 1080);
+        check(s, "Invidious ladder prefers VP9 over AV1",
+              inv_1080 && !inv_1080->muxed &&
+              g_strcmp0(inv_1080->video_url,
+                        "https://example.com/inv-vp9.webm") == 0);
+        ft_stream_quality_set_free(inv_set);
+        json_object_put(inv_root);
 
         if (thumb_picture) {
             gint pmin200 = 0, pnat200 = 0, pmin400 = 0, pnat400 = 0;
@@ -1809,9 +2015,12 @@ player_cache_hit_cb(json_object *result, const gchar *error, gpointer user_data)
 
     player_check(s, "cached resolver returned a format ladder",
                  result != NULL && error == NULL);
+    /* The callback runs from a main-loop idle, so this measures scheduling
+     * latency too.  A yt-dlp run takes seconds; half a second still proves
+     * the answer came from the memory cache. */
     gchar *label = g_strdup_printf(
         "cached resolver answered in %" G_GINT64_FORMAT " us", elapsed);
-    player_check(s, label, elapsed < 100000);
+    player_check(s, label, elapsed < 500000);
     g_free(label);
 }
 
@@ -1919,7 +2128,9 @@ player_test_ready(gpointer user_data)
     g_free(label);
 
     s->progress_start = ft_player_get_position(p);
-    g_timeout_add(2500, player_test_progress, s);
+    const gchar *hold = g_getenv("OPENLECTURE_PLAYER_HOLD");
+    guint hold_ms = hold ? (guint)MAX(1000, atoi(hold) * 1000) : 2500;
+    g_timeout_add(hold_ms, player_test_progress, s);
     return G_SOURCE_REMOVE;
 }
 

@@ -40,4 +40,10 @@ guint ft_card_pool_size(FtCardPool *pool);
  * when its visible metadata actually changed. */
 FtCardPool *ft_video_card_pool_new(GCallback on_activated, gpointer user_data);
 
+/* Same, but cards show a remove button; on_remove_requested receives the
+ * "video-remove-requested" signal with the video id. */
+FtCardPool *ft_video_card_pool_new_removable(GCallback on_activated,
+                                             GCallback on_remove_requested,
+                                             gpointer user_data);
+
 #endif /* OPENLECTURE_CARD_POOL_H */

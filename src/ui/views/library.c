@@ -13,8 +13,10 @@
 
 typedef struct {
     FtApp *app;
+    GtkWidget *view;
     GtkWidget *title;
     GtkWidget *history_title;
+    GtkWidget *history_clear;
     GtkWidget *history_grid;
     GtkWidget *history_wrap;
     GtkWidget *history_empty;
@@ -300,6 +302,8 @@ library_sync(LibraryViewData *d)
 
     if (d->history_title)
         gtk_label_set_text(GTK_LABEL(d->history_title), "Continue Watching");
+    if (d->history_clear)
+        gtk_widget_set_visible(d->history_clear, history_count > 0);
     if (d->history_grid)
         ft_card_pool_sync(d->history_grid, d->history_pool, d->history_cards);
     if (d->history_empty)
@@ -307,6 +311,87 @@ library_sync(LibraryViewData *d)
 
     ft_card_pool_sync(d->grid, d->pool, d->cards);
     gtk_widget_set_visible(d->empty, count == 0);
+}
+
+static void
+on_history_remove_requested(FtVideoCard *card, const gchar *video_id,
+                            gpointer user_data)
+{
+    (void)card;
+    LibraryViewData *d = user_data;
+    if (!video_id || !*video_id)
+        return;
+
+    gchar *path = ft_storage_default_path();
+    FtStorage storage;
+    if (ft_storage_open(path, &storage)) {
+        if (ft_storage_remove_history(&storage, video_id))
+            d->app->history_revision++;
+        ft_storage_close(&storage);
+    }
+    g_free(path);
+
+    library_load_history(d);
+    library_sync(d);
+}
+
+static void
+on_clear_history_finished(GObject *source, GAsyncResult *result,
+                          gpointer user_data)
+{
+    GtkWidget *view = user_data;
+    GError *error = NULL;
+    gint choice = gtk_alert_dialog_choose_finish(GTK_ALERT_DIALOG(source),
+                                                 result, &error);
+    if (error) {
+        g_warning("clear-history dialog failed: %s", error->message);
+        g_clear_error(&error);
+    }
+
+    if (choice == 1) {
+        LibraryViewData *d = g_object_get_data(G_OBJECT(view), "library-data");
+        if (d) {
+            gchar *path = ft_storage_default_path();
+            FtStorage storage;
+            if (ft_storage_open(path, &storage)) {
+                ft_storage_clear_history(&storage);
+                ft_storage_close(&storage);
+            }
+            g_free(path);
+            d->app->history_revision++;
+            library_load_history(d);
+            library_sync(d);
+        }
+    }
+
+    /* Both refs were taken in on_clear_history_clicked(). */
+    g_object_unref(source);
+    g_object_unref(view);
+}
+
+static void
+on_clear_history_clicked(GtkButton *button, gpointer user_data)
+{
+    LibraryViewData *d = user_data;
+    GtkRoot *root = gtk_widget_get_root(GTK_WIDGET(button));
+    if (!GTK_IS_WINDOW(root))
+        return;
+
+    GtkAlertDialog *dialog = gtk_alert_dialog_new("Clear Continue Watching?");
+    gtk_alert_dialog_set_detail(
+        dialog,
+        "This removes every saved resume position. Your playlists are not "
+        "affected.");
+    const gchar *buttons[] = { "Cancel", "Clear history", NULL };
+    gtk_alert_dialog_set_buttons(dialog, buttons);
+    gtk_alert_dialog_set_cancel_button(dialog, 0);
+    gtk_alert_dialog_set_default_button(dialog, 0);
+
+    g_object_ref(dialog);
+    g_object_ref(d->view);
+    gtk_alert_dialog_choose(dialog, GTK_WINDOW(root), NULL,
+                            on_clear_history_finished, d->view);
+    g_object_unref(dialog);
 }
 
 static GtkWidget *
@@ -348,6 +433,7 @@ ft_view_library_new(FtApp *app)
 
     LibraryViewData *d = g_new0(LibraryViewData, 1);
     d->app = app;
+    d->view = box;
     d->last_rev = G_MAXUINT;
 
     GtkWidget *header = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
@@ -369,8 +455,23 @@ ft_view_library_new(FtApp *app)
     GtkWidget *content = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     gtk_widget_set_hexpand(content, TRUE);
 
+    GtkWidget *history_header = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+    gtk_widget_set_hexpand(history_header, TRUE);
     d->history_title = library_section_title("Continue Watching");
-    gtk_box_append(GTK_BOX(content), d->history_title);
+    gtk_widget_set_hexpand(d->history_title, TRUE);
+    gtk_box_append(GTK_BOX(history_header), d->history_title);
+
+    d->history_clear = gtk_button_new_with_label("Clear history");
+    gtk_widget_set_name(d->history_clear, "library-clear-history");
+    gtk_widget_add_css_class(d->history_clear, "flat");
+    gtk_widget_set_valign(d->history_clear, GTK_ALIGN_CENTER);
+    gtk_widget_set_tooltip_text(d->history_clear,
+                               "Remove all videos from Continue Watching");
+    gtk_widget_set_visible(d->history_clear, FALSE);
+    g_signal_connect(d->history_clear, "clicked",
+                     G_CALLBACK(on_clear_history_clicked), d);
+    gtk_box_append(GTK_BOX(history_header), d->history_clear);
+    gtk_box_append(GTK_BOX(content), history_header);
 
     d->history_grid = library_flow_box_new();
     gtk_widget_set_name(d->history_grid, "library-history-grid");
@@ -408,8 +509,9 @@ ft_view_library_new(FtApp *app)
 
     d->pool = ft_video_card_pool_new(
         G_CALLBACK(on_library_card_activated), d);
-    d->history_pool = ft_video_card_pool_new(
-        G_CALLBACK(on_history_card_activated), d);
+    d->history_pool = ft_video_card_pool_new_removable(
+        G_CALLBACK(on_history_card_activated),
+        G_CALLBACK(on_history_remove_requested), d);
 
     g_object_set_data_full(G_OBJECT(box), "library-data", d,
                            library_view_data_free);

@@ -27,6 +27,8 @@ typedef enum {
 typedef void (*FtPlayerReadyFunc)(gboolean ok, const gchar *error_message,
                                   gpointer user_data);
 
+typedef struct _FtReader FtReader;
+
 typedef struct _FtPlayer {
     FtPlayerState state;
     gchar *last_error;            /* owned; last open or read failure */
@@ -47,11 +49,8 @@ typedef struct _FtPlayer {
     struct SwrContext *swr_ctx;
     AVFrame *frame;
     AVFrame *rgb_frame;           /* software copy of a hardware frame */
-    AVPacket *packet;             /* video/muxed packet */
-    AVPacket *audio_packet;       /* separate audio input packet */
-    gboolean read_audio_next;     /* alternates between the two inputs */
-    gboolean video_eof;
-    gboolean audio_eof;
+    AVPacket *packet;             /* readiness sentinel; readers own their packets */
+    AVPacket *audio_packet;       /* separate audio input sentinel */
     AVBufferRef *hw_device_ref;   /* VAAPI device, NULL when decoding on CPU */
     gboolean hw_decoding;
 
@@ -97,12 +96,69 @@ typedef struct _FtPlayer {
 
     SDL_Thread *thread;
     gboolean quit;
+
+    /* Read-ahead.  Dedicated reader threads demux each input independently,
+     * so a stalled video socket cannot starve audio and the decode loop can
+     * catch up after a network blip instead of falling permanently behind. */
+    GMutex read_lock;
+    GCond read_cond;
+    FtReader *reader_video;
+    FtReader *reader_audio;
+    GThread *reader_video_thread;
+    GThread *reader_audio_thread;
+    gint readers_busy;            /* atomic count inside av_read_frame() */
+    gboolean reader_paused;       /* seek in progress; readers must idle */
+    gboolean reader_abort;        /* fatal read error */
+    gboolean reader_eof_video;
+    gboolean reader_eof_audio;
+    gboolean read_error;
+    GQueue *video_packets;        /* of FtQueuedPacket */
+    GQueue *audio_packets;
+    gsize video_packet_bytes;
+    gsize audio_packet_bytes;
+
     gboolean seek_pending;
     /* TRUE while av_seek_frame() runs.  The AVIO interrupt callback uses it to
      * abort an in-flight av_read_frame() promptly on a new seek, without
      * interrupting the seek itself. */
     gboolean seeking_now;
+    /* Last automatic re-seek used to recover from a video stall.  Rate-limits
+     * recovery attempts on a network that cannot keep up with the bitrate. */
+    gint64 last_resync_us;
     gdouble seek_target;
+    gboolean perf_enabled;        /* OPENLECTURE_PLAYER_STATS=1 */
+    gint64 perf_last_us;
+    guint64 perf_frames;
+    guint64 perf_decoded;
+    guint64 perf_video_pkts;
+    guint64 perf_audio_pkts;
+    guint64 perf_receive_calls;
+    guint64 perf_receive_fail;
+    guint64 perf_no_buffer;
+    guint64 perf_no_scaler;
+    guint64 perf_seek_skips;
+    guint64 perf_transfer_fail;
+    gint perf_last_transfer_err;
+    gint perf_last_receive_err;
+    gboolean perf_logged_frame;
+    gdouble perf_first_pts;
+    gdouble perf_last_pts;
+    gint64 perf_first_wall;
+    gint64 perf_last_wall;
+    guint64 perf_late_frames;
+    guint64 perf_late_drops;
+    guint64 perf_coalesced;
+    guint64 perf_resyncs;
+    gint64 perf_decode_us;
+    gint64 perf_send_us;
+    gint64 perf_wait_us;
+    gint64 perf_xfer_us;
+    gint64 perf_scale_us;
+    gint64 perf_convert_us;
+    gint perf_texture_us;
+    gint64 perf_max_decode_us;
+    gint64 perf_max_convert_us;
+
     /* After a seek, decoded frames before this PTS are dropped so playback
      * resumes at the requested time rather than the preceding keyframe. */
     gdouble seek_skip_until;

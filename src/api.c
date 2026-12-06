@@ -546,10 +546,19 @@ ytdlp_spawn_sync(const gchar *program, const gchar *url,
                  gchar **stdout_str, gchar **stderr_str,
                  gint *wait_status, GError **spawn_err)
 {
-    /* Prefer the creator's original audio over auto-dubbed tracks, then fall
-     * back to the best available audio. */
+    /* Prefer hardware-decodable H.264, then VP9, and never let yt-dlp fall
+     * back to AV1 (1080p60 AV1 cannot be software-decoded smoothly here).
+     * Audio still prefers the creator's original track over auto-dubs. */
     const gchar *fmt =
-        "bv*+ba[format_note*=original]/bv*+ba[language^=bn]/bv*+ba/b";
+        "bv*[vcodec^=avc1]+ba[format_note*=original]/"
+        "bv*[vcodec^=avc1]+ba[language^=bn]/"
+        "bv*[vcodec^=avc1]+ba/"
+        "bv*[vcodec^=vp9]+ba[format_note*=original]/"
+        "bv*[vcodec^=vp9]+ba[language^=bn]/"
+        "bv*[vcodec^=vp9]+ba/"
+        "bv*[vcodec!*=av01]+ba[format_note*=original]/"
+        "bv*[vcodec!*=av01]+ba/"
+        "b[ext=mp4]/b";
 
     GPtrArray *argv = g_ptr_array_new();
     g_ptr_array_add(argv, (gpointer)program);
@@ -1458,6 +1467,10 @@ parse_format_array(UrlCandidate adaptive[FT_STREAM_QUALITY_COUNT],
                 vscore = 100;
                 if (strstr(type, "avc1") || strstr(type, "h264"))
                     vscore += 500;
+                else if (strstr(type, "vp9") || strstr(type, "vp09"))
+                    vscore += 200;
+                if (strstr(type, "av01"))
+                    vscore -= 100000;
                 if (strstr(type, "mp4"))
                     vscore += 50;
                 if (strstr(type, "m3u8"))
@@ -1482,8 +1495,15 @@ parse_format_array(UrlCandidate adaptive[FT_STREAM_QUALITY_COUNT],
             if (has_video) {
                 vscore = 100;
                 if (vcodec && (g_str_has_prefix(vcodec, "avc1") ||
-                               g_str_has_prefix(vcodec, "h264")))
+                               g_str_has_prefix(vcodec, "h264") ||
+                               g_str_has_prefix(vcodec, "avc3")))
                     vscore += 500;
+                else if (vcodec && (g_str_has_prefix(vcodec, "vp9") ||
+                                    g_str_has_prefix(vcodec, "vp09")))
+                    vscore += 200;
+                /* Last resort only: AV1 is too slow without hardware decode. */
+                if (vcodec && g_str_has_prefix(vcodec, "av01"))
+                    vscore -= 100000;
                 if (ext && g_strcmp0(ext, "mp4") == 0)
                     vscore += 50;
                 if (protocol && strstr(protocol, "m3u8"))

@@ -10,8 +10,15 @@ add_icon_search_paths(void)
 {
     GtkIconTheme *theme =
         gtk_icon_theme_get_for_display(gdk_display_get_default());
+    if (!theme)
+        return;
+
+    /* The icon set is compiled into the executable, so a copied or portable
+     * binary still shows the Open Lecture icon in the launcher/taskbar. */
+    gtk_icon_theme_add_resource_path(theme, "/org/openlecture/icons");
+
     g_autofree gchar *exe = g_file_read_link("/proc/self/exe", NULL);
-    if (!theme || !exe)
+    if (!exe)
         return;
 
     g_autofree gchar *bindir = g_path_get_dirname(exe);

@@ -386,6 +386,26 @@ ft_storage_load_history(FtStorage *storage)
 }
 
 gboolean
+ft_storage_remove_history(FtStorage *storage, const gchar *video_id)
+{
+    g_return_val_if_fail(storage && storage->keyfile && video_id, FALSE);
+
+    if (!g_key_file_remove_key(storage->keyfile, FT_GROUP_HISTORY, video_id,
+                               NULL))
+        return FALSE;
+
+    /* Do not leave an empty [History] group behind after the last removal. */
+    gsize remaining = 0;
+    gchar **keys = g_key_file_get_keys(storage->keyfile, FT_GROUP_HISTORY,
+                                       &remaining, NULL);
+    g_strfreev(keys);
+    if (remaining == 0)
+        g_key_file_remove_group(storage->keyfile, FT_GROUP_HISTORY, NULL);
+
+    return ft_storage_save(storage);
+}
+
+gboolean
 ft_storage_clear_history(FtStorage *storage)
 {
     g_return_val_if_fail(storage && storage->keyfile, FALSE);

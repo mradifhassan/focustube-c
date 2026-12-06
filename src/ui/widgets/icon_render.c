@@ -224,10 +224,13 @@ ft_icon_render_texture(FtIconName name, gint size, const gchar *hex_color)
 
     guchar *data = cairo_image_surface_get_data(surf);
     gint stride = cairo_image_surface_get_stride(surf);
-    GdkPixbuf *pixbuf = gdk_pixbuf_new_from_data(data, GDK_COLORSPACE_RGB, TRUE, 8,
-                                                  size, size, stride, NULL, NULL);
-    GdkTexture *tex = gdk_texture_new_for_pixbuf(pixbuf);
-    g_object_unref(pixbuf);
+    /* Cairo ARGB32 is premultiplied and in native byte order, which is
+     * exactly GDK_MEMORY_DEFAULT.  g_bytes_new() copies the pixels so the
+     * surface can be released immediately. */
+    GBytes *bytes = g_bytes_new(data, (gsize)stride * (gsize)size);
+    GdkTexture *tex = gdk_memory_texture_new(size, size, GDK_MEMORY_DEFAULT,
+                                             bytes, stride);
+    g_bytes_unref(bytes);
     cairo_surface_destroy(surf);
     return tex;
 }

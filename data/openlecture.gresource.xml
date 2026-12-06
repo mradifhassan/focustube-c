@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<gresources>
+  <gresource prefix="/org/openlecture">
+    <!-- Full icon theme so the window/launcher icon works from a single
+         binary, without a separate data installation. -->
+    <file>icons/hicolor/16x16/apps/openlecture.png</file>
+    <file>icons/hicolor/24x24/apps/openlecture.png</file>
+    <file>icons/hicolor/32x32/apps/openlecture.png</file>
+    <file>icons/hicolor/48x48/apps/openlecture.png</file>
+    <file>icons/hicolor/64x64/apps/openlecture.png</file>
+    <file>icons/hicolor/128x128/apps/openlecture.png</file>
+    <file>icons/hicolor/256x256/apps/openlecture.png</file>
+    <file>icons/hicolor/512x512/apps/openlecture.png</file>
+    <file>icons/hicolor/index.theme</file>
+    <file>openlecture-logo.png</file>
+  </gresource>
+</gresources>

@@ -27,6 +27,15 @@ ffmpeg_deps = [
     dependency('libavutil'),
 ]
 
+# ---------------------------------------------------------------- resources
+gnome = import('gnome')
+app_resources = gnome.compile_resources(
+  'openlecture-resources',
+  'data/openlecture.gresource.xml',
+  source_dir: 'data',
+  c_name: 'openlecture',
+)
+
 # ---------------------------------------------------------------- include dirs
 inc_dirs = include_directories('include')
 
@@ -60,7 +69,7 @@ sources = [
 
 # ---------------------------------------------------------------- executable
 executable('openlecture',
-  sources,
+  sources, app_resources,
   include_directories: inc_dirs,
   install: true,
   dependencies: [

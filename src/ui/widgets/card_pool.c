@@ -200,6 +200,7 @@ ft_card_pool_sync(GtkWidget *container, FtCardPool *pool, GList *items)
 
 typedef struct {
     GCallback callback;
+    GCallback remove_callback;
     gpointer user_data;
 } VideoPoolCtx;
 
@@ -217,6 +218,11 @@ video_pool_create_ctx(const gchar *id, gpointer item, gpointer user_data)
     GtkWidget *card = ft_video_card_new(item);
     if (ctx->callback)
         g_signal_connect(card, "video-activated", ctx->callback, ctx->user_data);
+    if (ctx->remove_callback) {
+        ft_video_card_set_removable(FT_VIDEO_CARD(card), TRUE);
+        g_signal_connect(card, FT_VIDEO_CARD_SIGNAL_REMOVE,
+                         ctx->remove_callback, ctx->user_data);
+    }
     return card;
 }
 
@@ -251,6 +257,20 @@ ft_video_card_pool_new(GCallback on_activated, gpointer user_data)
 {
     VideoPoolCtx *ctx = g_new0(VideoPoolCtx, 1);
     ctx->callback = on_activated;
+    ctx->user_data = user_data;
+
+    return ft_card_pool_new(video_pool_create_ctx, video_pool_update,
+                            video_pool_key, ctx, video_pool_ctx_free);
+}
+
+FtCardPool *
+ft_video_card_pool_new_removable(GCallback on_activated,
+                                 GCallback on_remove_requested,
+                                 gpointer user_data)
+{
+    VideoPoolCtx *ctx = g_new0(VideoPoolCtx, 1);
+    ctx->callback = on_activated;
+    ctx->remove_callback = on_remove_requested;
     ctx->user_data = user_data;
 
     return ft_card_pool_new(video_pool_create_ctx, video_pool_update,
