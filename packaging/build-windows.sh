@@ -11,7 +11,8 @@ set -eu
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 BUILDDIR=${BUILDDIR:-$ROOT/builddir}
 OUT=${OUT:-$ROOT/dist/OpenLecture}
-MINGW=${MINGW_PREFIX:-/mingw64}
+# UCRT64 is the current MSYS2 target that carries GTK4.
+MINGW=${MINGW_PREFIX:-/ucrt64}
 
 [ -f "$BUILDDIR/openlecture.exe" ] || {
     echo "error: $BUILDDIR/openlecture.exe not found; build first" >&2
@@ -21,13 +22,30 @@ MINGW=${MINGW_PREFIX:-/mingw64}
 rm -rf "$OUT"
 mkdir -p "$OUT/bin" "$OUT/share/icons" "$OUT/lib"
 
+# Copy one DLL and, recursively, everything it imports.  Recording only the
+# direct imports of openlecture.exe is not enough: gtk-4.dll pulls in GLib,
+# GDK, Pango and friends, and SDL2's compatibility layer pulls in SDL3.
+copy_one_dll() {
+    dll=$1
+    [ -n "$dll" ] || return 0
+    case "$dll" in
+        [A-Za-z]:*) dll=$(cygpath -u "$dll" 2>/dev/null || echo "$dll") ;;
+    esac
+    case "$dll" in
+        "$MINGW"/*) ;;
+        *) return 0 ;;
+    esac
+    base=$(basename "$dll")
+    [ -f "$OUT/bin/$base" ] && return 0
+    cp "$dll" "$OUT/bin/$base"
+    copy_dlls "$OUT/bin/$base"
+}
+
 copy_dlls() {
     ldd "$1" 2>/dev/null |
-        awk -v prefix="$MINGW" '$2 == "=>" && index($3, prefix) == 1 { print $3 }' |
+        awk '$2 == "=>" { print $3 }' |
         while IFS= read -r dll; do
-            [ -n "$dll" ] || continue
-            base=$(basename "$dll")
-            [ -f "$OUT/bin/$base" ] || cp "$dll" "$OUT/bin/$base"
+            copy_one_dll "$dll"
         done
 }
 
@@ -46,6 +64,15 @@ if [ -f "$MINGW/bin/gdk-pixbuf-query-loaders.exe" ]; then
     cp "$MINGW/bin/gdk-pixbuf-query-loaders.exe" "$OUT/bin/"
     copy_dlls "$MINGW/bin/gdk-pixbuf-query-loaders.exe"
 fi
+# GIO modules (TLS, proxies) are also DLLs; resolve their imports as well.
+if [ -d "$MINGW/lib/gio/modules" ]; then
+    mkdir -p "$OUT/lib/gio"
+    cp -a "$MINGW/lib/gio/modules" "$OUT/lib/gio/"
+    for module in "$OUT"/lib/gio/modules/*.dll; do
+        [ -f "$module" ] || continue
+        copy_dlls "$module"
+    done
+fi
 
 # Runtime data that GTK normally finds under its installation prefix.
 for dir in glib-2.0 gtk-4.0 mime; do
@@ -55,10 +82,6 @@ if [ -d "$MINGW/share/icons/Adwaita" ]; then
     cp -a "$MINGW/share/icons/Adwaita" "$OUT/share/icons/"
 fi
 [ -d "$MINGW/etc/fonts" ] && cp -a "$MINGW/etc/fonts" "$OUT/etc/"
-[ -d "$MINGW/lib/gio/modules" ] && {
-    mkdir -p "$OUT/lib/gio"
-    cp -a "$MINGW/lib/gio/modules" "$OUT/lib/gio/"
-}
 
 # A short readme makes the portable folder self-explanatory.
 cat > "$OUT/README.txt" <<'EOF'

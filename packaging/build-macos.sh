@@ -77,7 +77,9 @@ cp "$png/256x256/apps/openlecture.png" "$iconset/icon_128x128@2x.png"
 cp "$png/256x256/apps/openlecture.png" "$iconset/icon_256x256.png"
 cp "$png/512x512/apps/openlecture.png" "$iconset/icon_256x256@2x.png"
 cp "$png/512x512/apps/openlecture.png" "$iconset/icon_512x512.png"
-cp "$png/512x512/apps/openlecture.png" "$iconset/icon_512x512@2x.png"
+# iconutil wants a 1024 px image for the @2x slot; upscale the 512 px source.
+sips -z 1024 1024 "$png/512x512/apps/openlecture.png" \
+    --out "$iconset/icon_512x512@2x.png" >/dev/null
 iconutil -c icns "$iconset" -o "$CONTENTS/Resources/OpenLecture.icns"
 rm -rf "$iconset"
 

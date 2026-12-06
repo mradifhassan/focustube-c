@@ -27,6 +27,7 @@ jobs:
         run: |
           docker run --rm -v "$PWD:/src" -w /src ubuntu:26.04 bash -c '
             set -eux
+            export DEBIAN_FRONTEND=noninteractive
             apt-get update
             apt-get install -y --no-install-recommends \
               build-essential meson ninja-build pkg-config git ca-certificates \
@@ -66,7 +67,9 @@ jobs:
               rpm-build desktop-file-utils xorg-x11-server-Xvfb
             dnf install -y \
               "https://download1.rpmfusion.org/free/fedora/rpmfusion-free-release-$(rpm -E %fedora).noarch.rpm"
-            dnf install -y ffmpeg-devel
+            # Fedora ships ffmpeg-free; replacing it with RPM Fusion's ffmpeg
+            # satisfies ffmpeg-devel and the libav* runtime libraries.
+            dnf install -y --allowerasing ffmpeg-devel
             meson setup builddir --buildtype=release --prefix=/usr
             ninja -C builddir
             XDG_CONFIG_HOME=$(mktemp -d) \
@@ -93,6 +96,10 @@ jobs:
         run: |
           docker run --rm -v "$PWD:/src" -w /src archlinux:base-devel bash -c '
             set -eux
+            # The base image has no initialized keyring, so the first upgrade
+            # of archlinux-keyring fails its signing hook.
+            pacman-key --init
+            pacman-key --populate archlinux
             pacman -Syu --noconfirm --needed \
               meson ninja gtk4 sdl2 ffmpeg curl json-c gdk-pixbuf2 \
               hicolor-icon-theme desktop-file-utils xorg-server-xvfb
@@ -124,25 +131,26 @@ jobs:
 
       - uses: msys2/setup-msys2@v2
         with:
-          msystem: MINGW64
+          # MSYS2 now builds GTK4 only for the UCRT64 (and clang64) targets.
+          msystem: UCRT64
           update: true
           install: >-
-            mingw-w64-x86_64-gcc
-            mingw-w64-x86_64-meson
-            mingw-w64-x86_64-ninja
-            mingw-w64-x86_64-pkgconf
-            mingw-w64-x86_64-gtk4
-            mingw-w64-x86_64-SDL2
-            mingw-w64-x86_64-ffmpeg
-            mingw-w64-x86_64-curl
-            mingw-w64-x86_64-json-c
-            mingw-w64-x86_64-gdk-pixbuf2
-            mingw-w64-x86_64-hicolor-icon-theme
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-meson
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-gtk4
+            mingw-w64-ucrt-x86_64-sdl2-compat
+            mingw-w64-ucrt-x86_64-ffmpeg
+            mingw-w64-ucrt-x86_64-curl
+            mingw-w64-ucrt-x86_64-json-c
+            mingw-w64-ucrt-x86_64-gdk-pixbuf2
+            mingw-w64-ucrt-x86_64-hicolor-icon-theme
             zip
 
       - name: Build
         run: |
-          meson setup builddir --buildtype=release --prefix=/mingw64
+          meson setup builddir --buildtype=release --prefix=/ucrt64
           ninja -C builddir
 
       - name: Assemble portable bundle
@@ -169,7 +177,7 @@ jobs:
   # --------------------------------------------------------------------------
   macos:
     name: macOS package (preview)
-    runs-on: macos-14
+    runs-on: macos-latest
     continue-on-error: true
     steps:
       - uses: actions/checkout@v4

@@ -82,8 +82,15 @@ on_shutdown(GApplication *app, gpointer user_data)
 {
     (void)app; (void)user_data;
     if (g_app) {
-        if (g_app->window)
+        if (g_app->window) {
+            /* The weak pointer writes into this FtApp when the window is
+             * finalized.  GtkApplication can keep the window alive past
+             * shutdown, so detach it before freeing the struct that owns the
+             * pointer. */
+            g_object_remove_weak_pointer(G_OBJECT(g_app->window),
+                                         (gpointer *)&g_app->window);
             gtk_window_destroy(GTK_WINDOW(g_app->window));
+        }
         ft_app_free(g_app);
         g_free(g_app);
         g_app = NULL;

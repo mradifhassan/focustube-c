@@ -7,6 +7,7 @@
 
 #include <gtk/gtk.h>
 #include <glib/gstdio.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
@@ -2771,6 +2772,10 @@ ft_smoke_stress_start(FtApp *app, guint cycles)
 void
 ft_smoke_maybe_start(FtApp *app)
 {
+    /* CI captures stdout through a pipe; line buffering keeps the last test
+     * visible if the process aborts during teardown. */
+    setvbuf(stdout, NULL, _IOLBF, 0);
+
     if (g_getenv("OPENLECTURE_SMOKE"))
         g_setenv("OPENLECTURE_CONTROLS_HIDE_MS", "120", TRUE);
 
