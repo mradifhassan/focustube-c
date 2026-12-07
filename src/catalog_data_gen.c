@@ -4,7 +4,6 @@
 
 #include "catalog.h"
 #include <string.h>
-#include <uchar.h>
 
 /* ==================================================================== */
 /*  Subscribed channels (auto-generated from channels.js)             */

@@ -644,15 +644,17 @@ ft_ytdlp_worker(GTask *task, gpointer source_object, gpointer task_data,
     gchar *url = g_strdup_printf("https://www.youtube.com/watch?v=%s", req->video_id);
     gchar *program = resolve_ytdlp_program();
 
-    if (!program) {
-        error = g_strdup("yt-dlp not found (install it or set OPENLECTURE_YTDLP)");
-        goto done;
-    }
-
+    /* Declared before the early jump so done: never frees indeterminate
+     * stack pointers when yt-dlp is missing. */
     gchar *stdout_str = NULL;
     gchar *stderr_str = NULL;
     gint wait_status = 0;
     GError *spawn_err = NULL;
+
+    if (!program) {
+        error = g_strdup("yt-dlp not found (install it or set OPENLECTURE_YTDLP)");
+        goto done;
+    }
 
     /* mediaconnect is consistently faster and is less likely to trigger the
      * web bot check.  The default, TV, and Android clients remain fallbacks. */

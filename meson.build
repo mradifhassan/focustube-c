@@ -74,7 +74,7 @@ if host_machine.system() == 'windows'
   sources += windows.compile_resources(
     'data/openlecture.rc',
     include_directories: include_directories('data'),
-    depends: files('data/openlecture.ico'),
+    depend_files: files('data/openlecture.ico'),
   )
 endif
 
