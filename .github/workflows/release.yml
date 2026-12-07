@@ -64,12 +64,8 @@ jobs:
             dnf install -y \
               meson ninja-build gcc pkgconf-pkg-config git ca-certificates \
               gtk4-devel SDL2-devel libcurl-devel json-c-devel \
+              ffmpeg-free-devel \
               rpm-build desktop-file-utils xorg-x11-server-Xvfb
-            dnf install -y \
-              "https://download1.rpmfusion.org/free/fedora/rpmfusion-free-release-$(rpm -E %fedora).noarch.rpm"
-            # Fedora ships ffmpeg-free; replacing it with RPM Fusion's ffmpeg
-            # satisfies ffmpeg-devel and the libav* runtime libraries.
-            dnf install -y --allowerasing ffmpeg-devel
             meson setup builddir --buildtype=release --prefix=/usr
             ninja -C builddir
             XDG_CONFIG_HOME=$(mktemp -d) \
@@ -146,6 +142,7 @@ jobs:
             mingw-w64-ucrt-x86_64-json-c
             mingw-w64-ucrt-x86_64-gdk-pixbuf2
             mingw-w64-ucrt-x86_64-hicolor-icon-theme
+            mingw-w64-ucrt-x86_64-nsis
             zip
 
       - name: Build
@@ -166,10 +163,21 @@ jobs:
           cd dist
           zip -qr "OpenLecture-${{ github.ref_name }}-windows-x64.zip" OpenLecture
 
+      - name: Build installer
+        run: |
+          version=$(sed -n "s/^  version: '\([^']*\)',/\1/p" meson.build | head -n 1)
+          makensis -V2 \
+            -DVERSION="$version" \
+            -DSRCDIR="$(cygpath -w "$PWD/dist/OpenLecture")" \
+            -DOUTFILE="$(cygpath -w "$PWD/dist/OpenLecture-Setup-$version.exe")" \
+            packaging/windows/openlecture.nsi
+
       - uses: actions/upload-artifact@v4
         with:
           name: windows-exe
-          path: dist/*.zip
+          path: |
+            dist/*.zip
+            dist/*.exe
           if-no-files-found: error
 
   # --------------------------------------------------------------------------
