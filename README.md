@@ -25,8 +25,9 @@ preview bundles for testing.
 | Debian / Ubuntu | `openlecture_<version>_amd64.deb` | `sudo apt install ./openlecture_*.deb` |
 | Fedora / RHEL | `openlecture-<version>-1.x86_64.rpm` | `sudo dnf install ./openlecture-*.rpm` |
 | Arch Linux | `openlecture-<version>-1-x86_64.pkg.tar.zst` | `sudo pacman -U ./openlecture-*.pkg.tar.zst` |
-| Windows (preview) | `OpenLecture-*-windows-x64.zip` | unzip and run `bin\openlecture.exe` |
-| macOS (preview) | `OpenLecture-*.dmg` | drag **Open Lecture** to Applications |
+| Windows (preview) | `OpenLecture-Setup-<version>.exe` | run the installer |
+| Windows portable (preview) | `OpenLecture-<version>-windows-x64.zip` | unzip and run `bin\openlecture.exe` |
+| macOS (preview) | `OpenLecture-<version>-macos.dmg` | drag **Open Lecture** to Applications |
 
 Every build needs [`yt-dlp`](https://github.com/yt-dlp/yt-dlp); the Windows and
 macOS bundles ship a copy, while Linux packages recommend the distro package.

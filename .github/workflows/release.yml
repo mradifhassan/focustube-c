@@ -160,8 +160,9 @@ jobs:
 
       - name: Zip portable bundle
         run: |
+          version=$(sed -n "s/^  version: '\([^']*\)',/\1/p" meson.build | head -n 1)
           cd dist
-          zip -qr "OpenLecture-${{ github.ref_name }}-windows-x64.zip" OpenLecture
+          zip -qr "OpenLecture-$version-windows-x64.zip" OpenLecture
 
       - name: Build installer
         run: |
@@ -210,8 +211,9 @@ jobs:
 
       - name: Create dmg
         run: |
+          version=$(sed -n "s/^  version: '\([^']*\)',/\1/p" meson.build | head -n 1)
           hdiutil create -volname "Open Lecture" -srcfolder dist/OpenLecture.app \
-            -ov -format UDZO "dist/OpenLecture-${GITHUB_REF_NAME}-macos.dmg"
+            -ov -format UDZO "dist/OpenLecture-$version-macos.dmg"
 
       - uses: actions/upload-artifact@v4
         with:
