@@ -651,6 +651,15 @@ step_cb(gpointer user_data)
               icon_theme && gtk_icon_theme_has_icon(icon_theme,
                                                     "openlecture"));
 
+        /* Plasma strips .desktop from the entry name before comparing it to
+         * the Wayland app_id.  An app_id ending in .desktop never matches and
+         * the taskbar falls back to the generic executable icon. */
+        const gchar *app_id =
+            g_application_get_application_id(G_APPLICATION(app->app));
+        check(s, "application id matches the desktop entry name",
+              g_strcmp0(app_id, OPENLECTURE_APP_ID) == 0 &&
+              !g_str_has_suffix(app_id, ".desktop"));
+
         smoke_history_storage_roundtrip(s);
         check(s, "home is the visible page",
               g_strcmp0(visible_page(app), "home") == 0);

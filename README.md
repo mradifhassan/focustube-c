@@ -175,9 +175,11 @@ The script installs the binary, `com.openlecture.desktop`, and the full icon
 set under `~/.local`, then refreshes `update-desktop-database`,
 `gtk-update-icon-cache`, and the Plasma menu cache (`kbuildsycoca6` or
 `kbuildsycoca5`). On Plasma the launcher entry, taskbar grouping, and window
-icon all resolve without a logout. The desktop file is named after the
-application ID (`com.openlecture.desktop`) so Wayland matches it; its
-`StartupWMClass=openlecture` covers X11.
+icon all resolve without a logout. The application ID is `com.openlecture`,
+so Wayland matches its `com.openlecture.desktop` entry; the entry's
+`StartupWMClass=openlecture` covers X11. The app ID must not include the
+`.desktop` suffix, or Plasma and GNOME cannot associate the window with the
+launcher and show a generic executable icon.
 
 You can also install manually with Meson:
 

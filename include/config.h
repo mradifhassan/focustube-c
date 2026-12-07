@@ -1,8 +1,11 @@
 #ifndef OPENLECTURE_CONFIG_H
 #define OPENLECTURE_CONFIG_H
 
-#define OPENLECTURE_VERSION "3.0.0"
-#define OPENLECTURE_APP_ID "com.openlecture.desktop"
+#define OPENLECTURE_VERSION "3.0.1"
+/* GApplication IDs must not include the .desktop suffix.  Plasma and GNOME
+ * compare the Wayland app_id with the desktop entry name without that suffix;
+ * "com.openlecture.desktop" fails the comparison and yields a generic icon. */
+#define OPENLECTURE_APP_ID "com.openlecture"
 #define OPENLECTURE_CATALOG_VERSION 25
 
 #define INVIDIOUS_INSTANCE_COUNT 5
