@@ -1,6 +1,6 @@
 /*
  * Catalog data model helpers, subject classification, and the related-videos
- * engine.  The built-in catalog itself lives in catalog_data_gen.c.
+ * engine.  The built-in catalog data lives in src/catalog_data/.
  */
 
 #include <string.h>

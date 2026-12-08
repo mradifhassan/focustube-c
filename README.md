@@ -215,6 +215,25 @@ Windows and macOS bundles are assembled on their native CI runners by
 runs `.github/workflows/release.yml`, which tests the UI under Xvfb, builds all
 five package types, and attaches them to the GitHub release.
 
+## Adding catalog content
+
+The built-in catalog is split into one file per channel under
+`src/catalog_data/`. Each channel file contains an editable `videos[]` array
+and `playlists[]` array:
+
+```c
+FT_SEED_VIDEO("dQw4w9WgXcQ", "Video title", "3:33",
+              "Description text\nSubject: Physics\nClass: HSC"),
+```
+
+Thumbnails are derived from the YouTube video id, and the channel id, name,
+color, and initials are inherited from the channel seed at the bottom of the
+file. To add a channel, copy a channel file, add it to
+`src/catalog_data/meson.build`, and register its seed in
+`src/catalog_data/registry.c`. No routing or UI code changes are needed. See
+`src/catalog_data/README.md` for playlist syntax, per-video overrides, and
+legacy data notes.
+
 ## Keyboard shortcuts
 
 Shortcuts work while the watch page is active and are ignored whenever a text
@@ -317,15 +336,23 @@ openlecture/
 │   ├── app.c                Shell, retained-view router, search state
 │   ├── api.c                libcurl workers, yt-dlp resolver, disk cache
 │   ├── player.c             Decode thread, A/V sync, seeking, buffering
-│   ├── catalog.c            Built-in catalog + related-video engine
-│   ├── catalog_data_gen.c   Generated catalog data
+│   ├── catalog.c            Catalog model + related-video engine
+│   ├── catalog_data/        One editable seed file per channel
+│   │   ├── README.md        How to add videos, playlists, and channels
+│   │   ├── registry.c       Seed registry and catalog loader
+│   │   ├── onnorokom_pathshala.c
+│   │   ├── khan_academy.c
+│   │   ├── alchemy.c
+│   │   ├── one_hour_classroom.c
+│   │   ├── logical_beliefs.c
+│   │   ├── organic_chemistry_tutor.c
+│   │   └── mit_ocw.c
 │   ├── router.c             Deep-link route parsing and hash sync
 │   ├── storage.c            GKeyFile persistence
 │   └── ui/
 │       ├── widgets/         Video cards, seekbar, avatars, async thumbs
 │       └── views/           Home, watch, search, channel, playlist, library
 ├── docs/screenshots/        README screenshots
-├── gen_catalog.py           Catalog generator
 └── builddir/                Meson build directory (generated)
 ```
 
@@ -335,7 +362,7 @@ The binary includes two optional harnesses, both driven by environment
 variables:
 
 ```bash
-# Full UI smoke test: 199 checks over retained views, search restore,
+# Full UI smoke test: 200 checks over retained views, search restore,
 # seek semantics, fullscreen auto-hide, keyboard shortcuts, history removal,
 # the AV1/VP9 resolver ladder, and the embedded icon set.
 GDK_BACKEND=x11 OPENLECTURE_SMOKE=1 OPENLECTURE_CONTROLS_HIDE_MS=120 \

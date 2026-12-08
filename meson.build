@@ -48,7 +48,6 @@ sources = [
   'src/storage.c',
   'src/api.c',
   'src/catalog.c',
-  'src/catalog_data_gen.c',
   'src/router.c',
   'src/platform.c',
   'src/player.c',
@@ -67,6 +66,9 @@ sources = [
   'src/ui/views/library.c',
   'src/ui/views/isolated.c',
 ]
+
+subdir('src/catalog_data')
+sources += catalog_data_sources
 
 # A Windows resource gives the .exe its own taskbar/Explorer icon.
 if host_machine.system() == 'windows'
