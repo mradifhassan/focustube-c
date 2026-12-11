@@ -9,9 +9,7 @@ JavaScript runtime, and no webview.
   <img src="data/icons/hicolor/256x256/apps/openlecture.png" alt="Open Lecture" width="128">
 </p>
 
-![Home feed](docs/screenshots/home.png)
-
-![Watch page](docs/screenshots/watch.png)
+<video src="view/assets/promo.mp4" width="100%" muted controls></video>
 
 ## Download
 
