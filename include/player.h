@@ -11,7 +11,17 @@
 #include <libavutil/frame.h>
 #include <libavutil/pixdesc.h>
 
-#include "app.h"
+#ifdef FT_ANDROID
+/* The Android front end has no GTK; frames are handed to the SDL renderer
+ * through ft_player_set_frame_callback(). */
+typedef gpointer FtVideoSurface;
+typedef void (*FtPlayerFrameFunc)(const guint8 *pixels, gint width,
+                                  gint height, gint stride,
+                                  gpointer user_data);
+#else
+#include <gtk/gtk.h>
+typedef GtkWidget *FtVideoSurface;
+#endif
 
 typedef enum {
     FT_PLAYER_IDLE,
@@ -88,6 +98,7 @@ typedef struct _FtPlayer {
     gsize frame_size;
     gint frame_stride;
     gboolean frame_posted;
+    gboolean front_is_post_seek;  /* front_buf holds a frame from this seek */
     guint frame_idle_id;          /* pending push_frame_idle source, 0 if none */
     /* Stays 1 until the first video frame after a load or seek is on screen;
      * audio is held back meanwhile so a stalled video cannot turn into
@@ -117,7 +128,9 @@ typedef struct _FtPlayer {
     gsize video_packet_bytes;
     gsize audio_packet_bytes;
 
-    gboolean seek_pending;
+    /* Written by the UI thread, read by the decode thread, the reader threads
+     * and FFmpeg's I/O interrupt callback, so it must be accessed atomically. */
+    gint seek_pending;
     /* TRUE while av_seek_frame() runs.  The AVIO interrupt callback uses it to
      * abort an in-flight av_read_frame() promptly on a new seek, without
      * interrupting the seek itself. */
@@ -125,6 +138,10 @@ typedef struct _FtPlayer {
     /* Last automatic re-seek used to recover from a video stall.  Rate-limits
      * recovery attempts on a network that cannot keep up with the bitrate. */
     gint64 last_resync_us;
+    /* Seek destination and the PTS before which decoded pictures are stale.
+     * Both are written by the UI thread and read by the decode thread; the
+     * lock keeps a later request from being read half-updated. */
+    GMutex seek_lock;
     gdouble seek_target;
     gboolean perf_enabled;        /* OPENLECTURE_PLAYER_STATS=1 */
     gint64 perf_last_us;
@@ -163,8 +180,13 @@ typedef struct _FtPlayer {
      * resumes at the requested time rather than the preceding keyframe. */
     gdouble seek_skip_until;
 
+#ifdef FT_ANDROID
+    FtPlayerFrameFunc frame_cb;   /* main-thread RGBA frame sink */
+    gpointer frame_cb_data;
+#else
     GtkWidget *gtk_picture;       /* strong ref while the player owns it */
     GdkTexture *gtk_texture;      /* current frame texture */
+#endif
 
     /* Results from an older async load are discarded when this changes. */
     guint load_generation;
@@ -175,19 +197,19 @@ void ft_player_free(FtPlayer *player);
 
 /* Blocking load of a direct stream URL. */
 gboolean ft_player_load(FtPlayer *player, const gchar *stream_url,
-                        GtkWidget *video_area);
+                        FtVideoSurface video_area);
 
 /* Non-blocking load; the callback fires on the main thread.  Safe to call
  * again while a previous load is in flight (the stale result is discarded). */
 void ft_player_load_async(FtPlayer *player, const gchar *stream_url,
-                          GtkWidget *video_area, FtPlayerReadyFunc callback,
+                          FtVideoSurface video_area, FtPlayerReadyFunc callback,
                           gpointer user_data);
 
 /* Like ft_player_load_async(), but a non-NULL audio_url is opened as a
  * separate audio-only input, leaving the video input to supply only video
  * packets.  Used for adaptive DASH streams. */
 void ft_player_load_async2(FtPlayer *player, const gchar *stream_url,
-                           const gchar *audio_url, GtkWidget *video_area,
+                           const gchar *audio_url, FtVideoSurface video_area,
                            FtPlayerReadyFunc callback, gpointer user_data);
 
 void ft_player_play(FtPlayer *player);
@@ -211,6 +233,13 @@ FtPlayerState ft_player_get_state(FtPlayer *player);
 const gchar *ft_player_get_error(FtPlayer *player);
 /* TRUE while the picture for a load/seek has not been published yet. */
 gboolean ft_player_is_buffering(FtPlayer *player);
+
+#ifdef FT_ANDROID
+/* Installs the sink that receives every published frame on the main thread.
+ * The pixel buffer is only valid for the duration of the call. */
+void ft_player_set_frame_callback(FtPlayer *player, FtPlayerFrameFunc callback,
+                                  gpointer user_data);
+#endif
 
 gpointer ft_player_decode_thread(gpointer user_data);
 gboolean ft_player_start_decode(FtPlayer *player);

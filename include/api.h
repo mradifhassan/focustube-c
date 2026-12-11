@@ -7,6 +7,7 @@
 
 #include "app.h"
 #include "catalog.h"
+#include "stream_formats.h"
 
 typedef struct FtApiRequest FtApiRequest;
 
@@ -57,44 +58,6 @@ void ft_api_stream_cache_clear(void);
 /* Drops one video's memory and disk cache entry.  Used when playback finds
  * that the signed URLs have expired before the normal four-hour TTL. */
 void ft_api_stream_cache_remove(const gchar *video_id);
-
-/* Picks the best direct stream URL from a yt-dlp ("formats") or Invidious
- * ("formatStreams" / "adaptiveFormats") response.  Returns a borrowed pointer
- * into result, or NULL. */
-const gchar *ft_api_find_stream_url(json_object *result);
-
-/* yt-dlp lists every available format; the watch page parses that once into a
- * small ladder of selectable heights.  Adaptive video formats are paired with
- * the best audio-only format, while muxed streams carry their own audio. */
-
-#define FT_STREAM_QUALITY_COUNT 4
-
-typedef struct {
-    gint height;          /* 1080, 720, 480 or 360 */
-    gboolean available;
-    gboolean muxed;       /* video_url already contains audio */
-    gchar *video_url;     /* owned */
-    gchar *audio_url;     /* owned; NULL when muxed or no audio-only format */
-} FtStreamQuality;
-
-typedef struct {
-    gchar *audio_url;     /* owned: shared audio-only URL, may be NULL */
-    FtStreamQuality qualities[FT_STREAM_QUALITY_COUNT];
-} FtStreamQualitySet;
-
-/* Parse a yt-dlp or Invidious response into the 1080/720/480/360 ladder.
- * Returns NULL when the response contains no playable formats. */
-FtStreamQualitySet *ft_api_parse_stream_qualities(json_object *result);
-
-void ft_stream_quality_set_free(FtStreamQualitySet *set);
-
-/* NULL when height is unavailable. */
-const FtStreamQuality *ft_stream_quality_set_find(const FtStreamQualitySet *set,
-                                                  gint height);
-
-/* Highest available quality, or NULL. */
-const FtStreamQuality *ft_stream_quality_set_default(
-    const FtStreamQualitySet *set);
 
 void ft_api_shutdown(void);
 

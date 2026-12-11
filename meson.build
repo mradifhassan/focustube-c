@@ -47,6 +47,7 @@ sources = [
   'src/config.c',
   'src/storage.c',
   'src/api.c',
+  'src/stream_formats.c',
   'src/catalog.c',
   'src/router.c',
   'src/platform.c',

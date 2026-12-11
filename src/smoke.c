@@ -1991,6 +1991,7 @@ typedef struct {
     gdouble switch_pos;
     guint quality_polls;
     guint seek_polls;
+    guint resume_polls;
     gint64 seek_started_us;
     gint64 resume_started_us;
     gchar *video_id;
@@ -2240,14 +2241,28 @@ player_test_resumed(gpointer user_data)
     PlayerTest *s = user_data;
     FtPlayer *p = s->app->player;
 
-    player_check(s, "playback resumed",
-                 ft_player_get_state(p) == FT_PLAYER_PLAYING);
+    if (s->resume_polls == 0) {
+        player_check(s, "playback resumed",
+                     ft_player_get_state(p) == FT_PLAYER_PLAYING);
+        gint64 resumed_ms =
+            (g_get_monotonic_time() - s->resume_started_us) / 1000;
+        g_print("PLAYER timing  resumed callback after %" G_GINT64_FORMAT
+                " ms\n", resumed_ms);
+    }
 
-    gint64 resumed_ms = (g_get_monotonic_time() - s->resume_started_us) / 1000;
-    g_print("PLAYER timing  resumed callback after %" G_GINT64_FORMAT
-            " ms\n", resumed_ms);
-
+    /* A backward seek starts at the preceding keyframe and the decoder skips
+     * to the requested time.  On a CDN that delivers near real time that
+     * pre-roll can take several seconds, so poll for the first advanced
+     * position instead of failing on a fixed 1.8 s deadline. */
     gdouble pos = ft_player_get_position(p);
+    if (pos <= s->seek_target + 0.2 && s->resume_polls++ < 150) {
+        g_timeout_add(100, player_test_resumed, s);
+        return G_SOURCE_REMOVE;
+    }
+
+    gint64 observed_ms = (g_get_monotonic_time() - s->resume_started_us) / 1000;
+    g_print("PLAYER timing  resume advanced after %" G_GINT64_FORMAT
+            " ms\n", observed_ms);
     gchar *label = g_strdup_printf(
         "position advances after resuming from %.1fs (now %.1fs)",
         s->seek_target, pos);

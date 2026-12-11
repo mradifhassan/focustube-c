@@ -3,7 +3,6 @@
 
 #include <glib.h>
 
-#include "app.h"
 #include "catalog.h"
 
 /* GKeyFile-backed INI file in the user config directory. */

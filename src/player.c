@@ -7,16 +7,16 @@
 #include <errno.h>
 
 #include "player.h"
-#include "app.h"
 #include "config.h"
-#include "api.h"
 
 #include <libavutil/opt.h>
 #include <libavutil/time.h>
 #include <libavutil/imgutils.h>
 #include <libavutil/mathematics.h>
 #include <libavutil/hwcontext.h>
+#ifndef FT_ANDROID
 #include <gdk/gdk.h>
+#endif
 
 #define AUDIO_OUT_RATE  48000
 #define AUDIO_OUT_CH    2
@@ -55,6 +55,53 @@ static gboolean push_frame_idle(gpointer user_data);
 static gpointer reader_thread_fn(gpointer data);
 static void player_join_readers(FtPlayer *p);
 
+/* Seek state is shared with the decode thread, the reader threads and
+ * FFmpeg's I/O interrupt callback.  The destination is read under seek_lock
+ * so a request that arrives mid-seek cannot expose a half-written double;
+ * seek_pending itself is atomic because the interrupt callback cannot take
+ * the lock while av_seek_frame() is running. */
+static gdouble
+player_seek_target(FtPlayer *p)
+{
+    g_mutex_lock(&p->seek_lock);
+    gdouble target = p->seek_target;
+    g_mutex_unlock(&p->seek_lock);
+    return target;
+}
+
+static gdouble
+player_seek_skip_until(FtPlayer *p)
+{
+    g_mutex_lock(&p->seek_lock);
+    gdouble until = p->seek_skip_until;
+    g_mutex_unlock(&p->seek_lock);
+    return until;
+}
+
+static void
+player_set_seek_skip_until(FtPlayer *p, gdouble seconds)
+{
+    g_mutex_lock(&p->seek_lock);
+    p->seek_skip_until = seconds;
+    g_mutex_unlock(&p->seek_lock);
+}
+
+static void
+player_request_seek(FtPlayer *p, gdouble target)
+{
+    g_mutex_lock(&p->seek_lock);
+    p->seek_target = target;
+    p->seek_skip_until = target;
+    g_mutex_unlock(&p->seek_lock);
+    g_atomic_int_set(&p->seek_pending, TRUE);
+}
+
+static gboolean
+player_seek_is_pending(FtPlayer *p)
+{
+    return g_atomic_int_get(&p->seek_pending) != 0;
+}
+
 static gdouble
 audio_cushion_seconds(FtPlayer *p)
 {
@@ -63,6 +110,20 @@ audio_cushion_seconds(FtPlayer *p)
     guint queued = SDL_GetQueuedAudioSize(p->audio_dev);
     return (gdouble)queued /
            (gdouble)(AUDIO_OUT_RATE * AUDIO_OUT_CH * 2);
+}
+
+/* The first picture after a seek has reached the screen.  Audio was held
+ * back so the decoder could not race through the soundtrack while video was
+ * still skipping to the target; releasing it here keeps both clocks on the
+ * same position.  Returns TRUE the first time the flag was cleared. */
+static gboolean
+player_release_audio_after_first_frame(FtPlayer *p)
+{
+    if (!g_atomic_int_compare_and_exchange(&p->await_first_frame, 1, 0))
+        return FALSE;
+    if (p->audio_opened && p->state == FT_PLAYER_PLAYING)
+        SDL_PauseAudioDevice(p->audio_dev, 0);
+    return TRUE;
 }
 
 static void
@@ -85,7 +146,7 @@ player_interrupt_cb(void *opaque)
     if (!p)
         return 0;
     return p->quit || p->reader_abort ||
-           (p->seek_pending && !p->seeking_now);
+           (player_seek_is_pending(p) && !p->seeking_now);
 }
 
 /* Must run after every input is opened. */
@@ -176,6 +237,26 @@ player_take_packet_locked(FtPlayer *p, gboolean audio_queue)
     return qp;
 }
 
+/* read_lock must be held.  Muxed inputs keep audio and video in one queue, so
+ * this walks past audio packets when the caller only wants a picture. */
+static FtQueuedPacket *
+player_take_video_locked(FtPlayer *p)
+{
+    for (GList *l = p->video_packets->head; l; l = l->next) {
+        FtQueuedPacket *qp = l->data;
+        if (qp->is_audio)
+            continue;
+
+        g_queue_delete_link(p->video_packets, l);
+        gsize size = (gsize)qp->pkt->size;
+        p->video_packet_bytes =
+            p->video_packet_bytes >= size ? p->video_packet_bytes - size : 0;
+        g_cond_broadcast(&p->read_cond);
+        return qp;
+    }
+    return NULL;
+}
+
 static void
 player_reader_error(FtPlayer *p, int err)
 {
@@ -218,7 +299,8 @@ reader_thread_fn(gpointer data)
                 ? p->audio_packet_bytes : p->video_packet_bytes;
             gsize cap = r->audio_input
                 ? AUDIO_QUEUE_CAP_BYTES : VIDEO_QUEUE_CAP_BYTES;
-            if (!p->reader_paused && !p->seek_pending && !r->eof &&
+            if (!p->reader_paused && !player_seek_is_pending(p) &&
+                !r->eof &&
                 bytes < cap)
                 break;
             g_cond_wait(&p->read_cond, &p->read_lock);
@@ -232,7 +314,7 @@ reader_thread_fn(gpointer data)
         g_atomic_int_add(&p->readers_busy, -1);
         if (ret == 0) {
             if (p->quit || p->reader_abort || p->reader_paused ||
-                p->seek_pending) {
+                player_seek_is_pending(p)) {
                 av_packet_unref(pkt);
             } else {
                 /* With split inputs the video context only contributes
@@ -244,7 +326,7 @@ reader_thread_fn(gpointer data)
                 player_queue_packet_locked(p, pkt, r->audio_input, is_audio);
             }
         } else if (ret == AVERROR_EOF && !p->reader_paused &&
-                   !p->seek_pending) {
+                   !player_seek_is_pending(p)) {
             r->eof = TRUE;
             if (r->audio_input)
                 p->reader_eof_audio = TRUE;
@@ -253,7 +335,7 @@ reader_thread_fn(gpointer data)
         }
         g_cond_broadcast(&p->read_cond);
         gboolean quitting = p->quit || p->reader_abort;
-        gboolean paused = p->reader_paused || p->seek_pending;
+        gboolean paused = p->reader_paused || player_seek_is_pending(p);
         g_mutex_unlock(&p->read_lock);
 
         if (ret == 0) {
@@ -318,7 +400,7 @@ player_close_media(FtPlayer *p)
     p->audio_stream_index = -1;
     p->video_width = p->video_height = 0;
     p->duration = 0;
-    p->seek_pending = FALSE;
+    g_atomic_int_set(&p->seek_pending, FALSE);
     p->seeking_now = FALSE;
     player_flush_packets(p);
 
@@ -367,9 +449,22 @@ ft_player_new(void)
     g_mutex_init(&p->frame_lock);
     g_mutex_init(&p->audio_lock);
     g_mutex_init(&p->read_lock);
+    g_mutex_init(&p->seek_lock);
     g_cond_init(&p->read_cond);
     return p;
 }
+
+#ifdef FT_ANDROID
+void
+ft_player_set_frame_callback(FtPlayer *p, FtPlayerFrameFunc callback,
+                             gpointer user_data)
+{
+    if (!p)
+        return;
+    p->frame_cb = callback;
+    p->frame_cb_data = user_data;
+}
+#endif
 
 void
 ft_player_free(FtPlayer *p)
@@ -378,13 +473,16 @@ ft_player_free(FtPlayer *p)
     ft_player_stop(p);
     g_clear_pointer(&p->stream_url, g_free);
     g_clear_pointer(&p->audio_url, g_free);
+#ifndef FT_ANDROID
     g_clear_object(&p->gtk_picture);
     g_clear_object(&p->gtk_texture);
+#endif
     g_clear_pointer(&p->video_packets, g_queue_free);
     g_clear_pointer(&p->audio_packets, g_queue_free);
     g_mutex_clear(&p->frame_lock);
     g_mutex_clear(&p->audio_lock);
     g_mutex_clear(&p->read_lock);
+    g_mutex_clear(&p->seek_lock);
     g_cond_clear(&p->read_cond);
     g_free(p);
 }
@@ -874,7 +972,7 @@ open_done(GObject *source, GAsyncResult *res, gpointer user_data)
     p->external_clock = 0;
     p->sync_start_us = g_get_monotonic_time();
     p->sync_start_pts = 0;
-    p->seek_pending = FALSE;
+    g_atomic_int_set(&p->seek_pending, FALSE);
     p->state = FT_PLAYER_IDLE;
     g_clear_pointer(&p->last_error, g_free);
 
@@ -890,7 +988,7 @@ open_done(GObject *source, GAsyncResult *res, gpointer user_data)
 
 static void
 player_load_async(FtPlayer *player, const gchar *stream_url,
-                  const gchar *audio_url, GtkWidget *video_area,
+                  const gchar *audio_url, FtVideoSurface video_area,
                   FtPlayerReadyFunc callback, gpointer user_data)
 {
     g_return_if_fail(player && stream_url);
@@ -900,8 +998,12 @@ player_load_async(FtPlayer *player, const gchar *stream_url,
     g_clear_pointer(&player->last_error, g_free);
     player->stream_url = g_strdup(stream_url);
     player->audio_url = g_strdup(audio_url);
+#ifndef FT_ANDROID
     if (video_area)
         player->gtk_picture = g_object_ref(video_area);
+#else
+    (void)video_area;
+#endif
     player->state = FT_PLAYER_LOADING;
 
     OpenResult *r = g_new0(OpenResult, 1);
@@ -922,7 +1024,7 @@ player_load_async(FtPlayer *player, const gchar *stream_url,
 
 void
 ft_player_load_async(FtPlayer *player, const gchar *stream_url,
-                     GtkWidget *video_area, FtPlayerReadyFunc callback,
+                     FtVideoSurface video_area, FtPlayerReadyFunc callback,
                      gpointer user_data)
 {
     player_load_async(player, stream_url, NULL, video_area, callback,
@@ -931,7 +1033,7 @@ ft_player_load_async(FtPlayer *player, const gchar *stream_url,
 
 void
 ft_player_load_async2(FtPlayer *player, const gchar *stream_url,
-                      const gchar *audio_url, GtkWidget *video_area,
+                      const gchar *audio_url, FtVideoSurface video_area,
                       FtPlayerReadyFunc callback, gpointer user_data)
 {
     player_load_async(player, stream_url, audio_url, video_area, callback,
@@ -939,15 +1041,20 @@ ft_player_load_async2(FtPlayer *player, const gchar *stream_url,
 }
 
 gboolean
-ft_player_load(FtPlayer *player, const gchar *stream_url, GtkWidget *video_area)
+ft_player_load(FtPlayer *player, const gchar *stream_url,
+               FtVideoSurface video_area)
 {
     g_return_val_if_fail(player && stream_url, FALSE);
 
     ft_player_stop(player);
     g_clear_pointer(&player->last_error, g_free);
     player->stream_url = g_strdup(stream_url);
+#ifndef FT_ANDROID
     if (video_area)
         player->gtk_picture = g_object_ref(video_area);
+#else
+    (void)video_area;
+#endif
 
     OpenResult r = { 0 };
     r.player = player;
@@ -1030,8 +1137,7 @@ ft_player_play(FtPlayer *p)
     if (p->state == FT_PLAYER_ENDED && p->thread) {
         SDL_WaitThread(p->thread, NULL);
         p->thread = NULL;
-        p->seek_target = 0;
-        p->seek_pending = TRUE;
+        player_request_seek(p, 0);
         p->external_clock = 0;
     }
 
@@ -1091,7 +1197,9 @@ ft_player_stop(FtPlayer *p)
     }
 
     player_close_media(p);
+#ifndef FT_ANDROID
     g_clear_object(&p->gtk_picture);
+#endif
     g_clear_pointer(&p->stream_url, g_free);
     g_clear_pointer(&p->audio_url, g_free);
 
@@ -1099,8 +1207,8 @@ ft_player_stop(FtPlayer *p)
     p->audio_clock = 0;
     p->video_clock = 0;
     p->external_clock = 0;
-    p->seek_pending = FALSE;
-    p->seek_skip_until = 0;
+    g_atomic_int_set(&p->seek_pending, FALSE);
+    player_set_seek_skip_until(p, 0);
     p->last_resync_us = 0;
     g_clear_pointer(&p->last_error, g_free);
 }
@@ -1123,8 +1231,10 @@ ft_player_seek(FtPlayer *p, gdouble seconds)
         p->thread = NULL;
     }
 
-    p->seek_target = seconds;
-    p->seek_pending = TRUE;
+    /* Publish the target and invalidate pictures from the old position
+     * before the decode thread starts tearing the current seek down. */
+    player_request_seek(p, seconds);
+    p->last_resync_us = g_get_monotonic_time();
     /* Publish the target immediately.  The UI poll must not fall back to the
      * old audio clock while the decode thread is still tearing down the
      * previous position. */
@@ -1237,11 +1347,20 @@ ft_player_get_position(FtPlayer *p)
 
     gdouble t;
 
-    if (p->seek_pending) {
-        t = p->seek_target;
+    if (player_seek_is_pending(p)) {
+        t = player_seek_target(p);
     } else if (p->audio_stream_index >= 0) {
         gdouble ac = audible_audio_clock(p);
-        t = (ac >= 0) ? ac : p->audio_clock;
+        if (ac >= 0) {
+            t = ac;
+        } else if (p->state == FT_PLAYER_PLAYING &&
+                   p->video_clock > p->audio_clock) {
+            /* The device underran and the last queued audio PTS is stale.
+             * Follow the picture instead of freezing the clock mid-video. */
+            t = p->video_clock;
+        } else {
+            t = p->audio_clock;
+        }
     } else if (p->video_clock > 0) {
         t = p->video_clock;
     } else {
@@ -1268,7 +1387,11 @@ ft_player_get_error(FtPlayer *p)
 gboolean
 ft_player_is_buffering(FtPlayer *p)
 {
-    return p && g_atomic_int_get(&p->await_first_frame) != 0;
+    /* seek_pending covers the interval between the UI request and do_seek()
+     * reaching the point where it can wait for a new picture.  Without it the
+     * spinner stays hidden while the old frame is still on screen. */
+    return p && (player_seek_is_pending(p) ||
+                 g_atomic_int_get(&p->await_first_frame) != 0);
 }
 
 /* Optional diagnostics for playback smoothness: OPENLECTURE_PLAYER_STATS=1
@@ -1378,11 +1501,13 @@ push_frame_idle(gpointer user_data)
     guint8 *snapshot = NULL;
     gsize size = 0;
     gint stride = 0, w = 0, h = 0;
+    gboolean post_seek = FALSE;
 
     gint64 started = g_get_monotonic_time();
 
     g_mutex_lock(&p->frame_lock);
     p->frame_idle_id = 0;
+    post_seek = p->front_is_post_seek;
     if (p->front_buf && p->frame_size > 0) {
         size = p->frame_size;
         stride = p->frame_stride;
@@ -1397,6 +1522,12 @@ push_frame_idle(gpointer user_data)
     if (!snapshot)
         return G_SOURCE_REMOVE;
 
+#ifdef FT_ANDROID
+    if (p->frame_cb && w > 0 && h > 0 && stride > 0) {
+        p->frame_cb(snapshot, w, h, stride, p->frame_cb_data);
+    }
+    g_free(snapshot);
+#else
     if (p->gtk_picture && w > 0 && h > 0 && stride > 0) {
         GBytes *bytes = g_bytes_new_take(snapshot, size);
         GdkTexture *tex = gdk_memory_texture_new(w, h, GDK_MEMORY_DEFAULT,
@@ -1410,16 +1541,25 @@ push_frame_idle(gpointer user_data)
     } else {
         g_free(snapshot);
     }
+#endif
 
     if (p->perf_enabled)
         g_atomic_int_add(&p->perf_texture_us,
                          (gint)(g_get_monotonic_time() - started));
 
     /* First picture after load/seek is on screen: let the soundtrack start.
-     * Running on the main thread means the texture is already committed. */
-    if (g_atomic_int_compare_and_exchange(&p->await_first_frame, 1, 0) &&
-        p->audio_opened && p->state == FT_PLAYER_PLAYING)
-        SDL_PauseAudioDevice(p->audio_dev, 0);
+     * Running on the main thread means the texture is already committed.  A
+     * queued callback from before the seek may run first; it must not release
+     * the audio while the front buffer still shows the old position.  Re-check
+     * after the upload because do_seek() may have invalidated the buffer while
+     * this callback was copying it. */
+    if (post_seek) {
+        g_mutex_lock(&p->frame_lock);
+        gboolean still_post_seek = p->front_is_post_seek;
+        g_mutex_unlock(&p->frame_lock);
+        if (still_post_seek)
+            player_release_audio_after_first_frame(p);
+    }
 
     return G_SOURCE_REMOVE;
 }
@@ -1434,6 +1574,7 @@ publish_video_frame(FtPlayer *p)
         guint8 *tmp = p->front_buf;
         p->front_buf = p->back_buf;
         p->back_buf = tmp;
+        p->front_is_post_seek = TRUE;
         if (!p->frame_posted) {
             p->frame_posted = TRUE;
             post = TRUE;
@@ -1457,7 +1598,7 @@ publish_video_frame(FtPlayer *p)
 static void
 do_seek(FtPlayer *p)
 {
-    gdouble target = p->seek_target;
+    gdouble target = player_seek_target(p);
     int64_t ts = (int64_t)(target * AV_TIME_BASE);
     if (p->perf_enabled)
         g_message("PLAYER seek  target %.2fs", target);
@@ -1489,7 +1630,13 @@ do_seek(FtPlayer *p)
     if (p->swr_ctx) swr_convert(p->swr_ctx, NULL, 0, NULL, 0);
 
     /* Mute and pause until the seek's first video frame is shown, otherwise
-     * audio starts over a frozen picture.  push_frame_idle() clears the flag. */
+     * audio starts over a frozen picture.  push_frame_idle() clears the flag.
+     * Invalidate the old front buffer first: a frame upload queued before the
+     * seek must not be allowed to release the audio. */
+    g_mutex_lock(&p->frame_lock);
+    p->front_is_post_seek = FALSE;
+    g_mutex_unlock(&p->frame_lock);
+
     if (p->audio_opened) {
         g_mutex_lock(&p->audio_lock);
         if (p->speed_stream)
@@ -1504,12 +1651,13 @@ do_seek(FtPlayer *p)
     p->audio_clock = target;
     p->video_clock = target;
     p->external_clock = target;
-    p->seek_skip_until = target;
+    player_set_seek_skip_until(p, target);
+    p->last_resync_us = g_get_monotonic_time();
     p->sync_start_us = g_get_monotonic_time();
     p->sync_start_pts = target;
 
     g_mutex_lock(&p->read_lock);
-    p->seek_pending = FALSE;
+    g_atomic_int_set(&p->seek_pending, FALSE);
     p->reader_paused = FALSE;
     g_cond_broadcast(&p->read_cond);
     g_mutex_unlock(&p->read_lock);
@@ -1520,7 +1668,7 @@ static void
 wait_for_frame_pts(FtPlayer *p, gdouble pts)
 {
     gint guard = 0;
-    while (!p->quit && !p->seek_pending &&
+    while (!p->quit && !player_seek_is_pending(p) &&
            p->state == FT_PLAYER_PLAYING && guard++ < 2000) {
         gdouble audible = audible_audio_clock(p);
         if (audible >= 0) {
@@ -1543,7 +1691,7 @@ wait_for_frame_pts(FtPlayer *p, gdouble pts)
 static gboolean
 receive_video_frame(FtPlayer *p)
 {
-    if (p->quit || p->seek_pending)
+    if (p->quit || player_seek_is_pending(p))
         return FALSE;
 
     if (p->perf_enabled)
@@ -1566,7 +1714,7 @@ receive_video_frame(FtPlayer *p)
     gdouble pts = (gdouble)p->frame->best_effort_timestamp *
                   av_q2d(st->time_base);
 
-    if (pts + 0.05 < p->seek_skip_until) {
+    if (pts + 0.05 < player_seek_skip_until(p)) {
         if (p->perf_enabled)
             p->perf_seek_skips++;
         av_frame_unref(p->frame);
@@ -1701,7 +1849,7 @@ decode_video_packet(FtPlayer *p, AVPacket *pkt)
      * drain a frame and retry the same packet. */
     int guard = 0;
     for (;;) {
-        if (p->quit || p->seek_pending)
+        if (p->quit || player_seek_is_pending(p))
             return;
         gint64 ts = g_get_monotonic_time();
         int ret = avcodec_send_packet(p->video_dec_ctx, pkt);
@@ -1758,7 +1906,7 @@ player_queue_audio(FtPlayer *p, const guint8 *data, gsize bytes)
 static gboolean
 receive_audio_frame(FtPlayer *p, AVFormatContext *ctx)
 {
-    if (p->quit || p->seek_pending)
+    if (p->quit || player_seek_is_pending(p))
         return FALSE;
 
     if (avcodec_receive_frame(p->audio_dec_ctx, p->frame) < 0)
@@ -1768,7 +1916,7 @@ receive_audio_frame(FtPlayer *p, AVFormatContext *ctx)
     gdouble pts = (gdouble)p->frame->best_effort_timestamp *
                   av_q2d(st->time_base);
 
-    if (pts + 0.05 < p->seek_skip_until) {
+    if (pts + 0.05 < player_seek_skip_until(p)) {
         av_frame_unref(p->frame);
         return TRUE;
     }
@@ -1817,7 +1965,7 @@ receive_audio_frame(FtPlayer *p, AVFormatContext *ctx)
                 if (SDL_GetQueuedAudioSize(p->audio_dev) < cushion)
                     queued = player_queue_audio(p, p->audio_buf, bytes);
             } else {
-                while (!p->quit && !p->seek_pending &&
+                while (!p->quit && !player_seek_is_pending(p) &&
                        SDL_GetQueuedAudioSize(p->audio_dev) > cushion)
                     SDL_Delay(5);
                 queued = player_queue_audio(p, p->audio_buf, bytes);
@@ -1841,7 +1989,7 @@ decode_audio_packet(FtPlayer *p, AVFormatContext *ctx, AVPacket *pkt)
 {
     int guard = 0;
     for (;;) {
-        if (p->quit || p->seek_pending)
+        if (p->quit || player_seek_is_pending(p))
             return;
         int ret = avcodec_send_packet(p->audio_dec_ctx, pkt);
         if (ret == AVERROR(EAGAIN)) {
@@ -1875,9 +2023,31 @@ player_read_next(FtPlayer *p, FtQueuedPacket **out_qp)
             g_mutex_unlock(&p->read_lock);
             return AVERROR_EXIT;
         }
-        if (p->seek_pending) {
+        if (player_seek_is_pending(p)) {
             g_mutex_unlock(&p->read_lock);
             return AVERROR(EAGAIN);
+        }
+
+        /* While waiting for the first picture after a seek, keep audio
+         * packets queued instead of decoding them.  Otherwise the audio
+         * decoder races through seconds of soundtrack in milliseconds, the
+         * audio clock jumps far ahead, and the video resync code seeks the
+         * picture to the end of the lecture. */
+        if (g_atomic_int_get(&p->await_first_frame)) {
+            *out_qp = player_take_video_locked(p);
+            if (*out_qp) {
+                g_mutex_unlock(&p->read_lock);
+                return 0;
+            }
+            if (p->reader_eof_video) {
+                /* No picture can arrive; let the remaining audio play. */
+                g_mutex_unlock(&p->read_lock);
+                player_release_audio_after_first_frame(p);
+                g_mutex_lock(&p->read_lock);
+                continue;
+            }
+            g_cond_wait(&p->read_cond, &p->read_lock);
+            continue;
         }
 
         if (!p->audio_fmt_ctx) {
@@ -1938,7 +2108,7 @@ decode_thread_fn(void *user_data)
 
     while (!p->quit) {
         player_perf_report(p, FALSE);
-        if (p->seek_pending) {
+        if (player_seek_is_pending(p)) {
             do_seek(p);
             continue;
         }
@@ -1968,6 +2138,9 @@ decode_thread_fn(void *user_data)
             p->state = FT_PLAYER_ENDED;
             p->external_clock = p->duration > 0
                 ? p->duration : p->video_clock;
+            /* No further picture can release the audio, and seeking to the
+             * very end can legitimately produce no frame past the target. */
+            player_release_audio_after_first_frame(p);
             break;
         }
         if (ret == AVERROR_EXIT) {
@@ -2002,8 +2175,11 @@ decode_thread_fn(void *user_data)
 
             /* A stalled video input leaves its read-ahead queue behind the
              * audible position.  Jump to the audio clock instead of decoding
-             * a backlog that would keep the picture frozen for seconds. */
+             * a backlog that would keep the picture frozen for seconds.  This
+             * is only meaningful once the post-seek picture is on screen;
+             * before that the audio clock is not authoritative. */
             if (vpts >= 0 && audible >= 0 &&
+                !g_atomic_int_get(&p->await_first_frame) &&
                 vpts + VIDEO_RESYNC_LAG < audible &&
                 now - p->last_resync_us > VIDEO_RESYNC_MIN_US) {
                 p->last_resync_us = now;
