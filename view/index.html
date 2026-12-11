@@ -1,0 +1,580 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Open Lecture</title>
+<meta name="description" content="Open Lecture is a free, native desktop app for educational YouTube lectures. Bangla and English courses, no feed rabbit holes, written in C with GTK4.">
+<link rel="icon" type="image/png" href="assets/favicon.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Unbounded:wght@500;700;800&family=Figtree:wght@400;500;600;700&family=Hind+Siliguri:wght@400;600&family=JetBrains+Mono:wght@400;600&display=swap">
+<style>
+/* Layout: charcoal "lecture hall" with one amber spotlight per section; screenshots framed as app windows; single-column story that widens into two-column splits. */
+:root {
+  --ink: #18191a;          /* page ground, from the logo charcoal */
+  --panel: #212222;        /* logo charcoal, raised surfaces */
+  --panel-2: #2b2c2c;
+  --line: #3a3a37;
+  --chalk: #f3efe6;        /* primary text */
+  --muted: #a9a59b;        /* secondary text, warm grey */
+  --amber: #ffbd58;        /* logo amber */
+  --amber-deep: #e89a2c;
+  --amber-ink: #241a08;    /* text on amber */
+  --red: #e5675b;
+
+  --f-display: "Unbounded", "Arial Rounded MT Bold", system-ui, sans-serif;
+  --f-body: "Figtree", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --f-bangla: "Hind Siliguri", "Noto Sans Bengali", "Figtree", sans-serif;
+  --f-mono: "JetBrains Mono", ui-monospace, "SFMono-Regular", Menlo, monospace;
+
+  --s-1: .875rem; --s0: 1rem; --s1: 1.25rem; --s2: 1.6rem; --s3: 2.2rem; --s4: clamp(2.4rem, 6vw, 4.4rem);
+  --wrap: 1120px;
+  color-scheme: dark;
+}
+
+* { box-sizing: border-box; }
+html { scroll-behavior: smooth; }
+@media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } * { animation: none !important; transition: none !important; } }
+body {
+  margin: 0; background: var(--ink); color: var(--chalk);
+  font: 400 1.0625rem/1.65 var(--f-body);
+  -webkit-font-smoothing: antialiased;
+}
+img { max-width: 100%; display: block; }
+a { color: var(--amber); text-decoration-thickness: 1px; text-underline-offset: 3px; }
+a:focus-visible, .btn:focus-visible { outline: 2px solid var(--amber); outline-offset: 3px; border-radius: 8px; }
+h1, h2, h3 { text-wrap: balance; margin: 0; }
+p { margin: 0; }
+.bn { font-family: var(--f-bangla); }
+
+.wrap {
+  max-width: var(--wrap); margin: 0 auto;
+  padding-left: max(16px, env(safe-area-inset-left, 0px));
+  padding-right: max(16px, env(safe-area-inset-right, 0px));
+}
+section { padding-block: clamp(4rem, 9vw, 7rem); }
+
+.eyebrow {
+  font: 600 .78rem/1 var(--f-mono); letter-spacing: .14em; text-transform: uppercase;
+  color: var(--amber); display: inline-flex; gap: .6rem; align-items: center;
+}
+.eyebrow::before { content: ""; width: 1.6rem; height: 2px; background: var(--amber); }
+.h2 { font: 700 var(--s3)/1.12 var(--f-display); letter-spacing: -.02em; }
+.lede { color: var(--muted); font-size: var(--s1); max-width: 60ch; }
+.head { display: grid; gap: 1rem; margin-bottom: 3rem; }
+
+/* ---------- nav ---------- */
+body::before { content: ""; position: fixed; inset: 0 0 auto; height: env(safe-area-inset-top, 0px); z-index: 10; background: var(--ink); }
+.nav {
+  position: sticky; top: env(safe-area-inset-top, 0px); z-index: 9;
+  background: color-mix(in srgb, var(--ink) 88%, transparent);
+  backdrop-filter: blur(10px); border-bottom: 1px solid var(--line);
+}
+.nav .wrap { display: flex; align-items: center; gap: 1.5rem; height: 64px; }
+.brand { display: flex; align-items: center; gap: .6rem; color: var(--chalk); text-decoration: none; font: 700 1rem var(--f-display); letter-spacing: -.01em; }
+.brand img { width: 34px; height: 34px; border-radius: 8px; }
+.brand b { color: var(--amber); font-weight: 700; }
+.nav ul { display: flex; gap: 1.4rem; list-style: none; margin: 0 0 0 auto; padding: 0; }
+.nav ul a { color: var(--muted); text-decoration: none; font-weight: 500; font-size: .95rem; }
+.nav ul a:hover { color: var(--chalk); }
+.nav .btn { padding: .5rem 1rem; font-size: .9rem; }
+@media (max-width: 760px) { .nav ul { display: none; } .nav .btn { margin-left: auto; } }
+
+/* ---------- buttons ---------- */
+.btn {
+  display: inline-flex; align-items: center; gap: .55rem;
+  padding: .85rem 1.4rem; border-radius: 999px; font-weight: 700; text-decoration: none;
+  border: 2px solid var(--amber); transition: transform .15s ease, background .15s ease;
+}
+.btn-solid { background: var(--amber); color: var(--amber-ink); }
+.btn-solid:hover { background: var(--amber-deep); border-color: var(--amber-deep); transform: translateY(-1px); }
+.btn-ghost { color: var(--chalk); border-color: var(--line); }
+.btn-ghost:hover { border-color: var(--amber); }
+.btn svg { width: 18px; height: 18px; flex: none; }
+
+/* ---------- hero ---------- */
+.hero { padding-block: clamp(3.5rem, 8vw, 6rem) 0; position: relative; overflow: hidden; }
+.hero::before {
+  content: ""; position: absolute; left: 50%; top: -18rem; width: 70rem; height: 40rem; translate: -50% 0;
+  background: radial-gradient(closest-side, color-mix(in srgb, var(--amber) 22%, transparent), transparent 70%);
+  pointer-events: none;
+}
+.hero .wrap { position: relative; display: grid; gap: 1.6rem; justify-items: start; }
+.tag {
+  font: 600 .8rem/1 var(--f-mono); color: var(--muted); border: 1px solid var(--line);
+  padding: .5rem .8rem; border-radius: 999px; background: var(--panel);
+}
+.tag em { color: var(--amber); font-style: normal; }
+.hero h1 { font: 800 var(--s4)/1.02 var(--f-display); letter-spacing: -.035em; max-width: 15ch; }
+.hero h1 .hl { color: var(--amber); }
+.hero .bn-line { font: 600 var(--s1)/1.4 var(--f-bangla); color: var(--amber); }
+.hero .lede { font-size: clamp(1.1rem, 2vw, 1.3rem); max-width: 56ch; }
+.cta { display: flex; flex-wrap: wrap; gap: .8rem; }
+.fine { color: var(--muted); font-size: var(--s-1); }
+
+.window {
+  margin-top: 3.5rem; border-radius: 14px; overflow: hidden; background: var(--panel);
+  border: 1px solid var(--line);
+  box-shadow: 0 40px 80px -30px rgba(0,0,0,.7), 0 0 0 1px rgba(255,189,88,.06);
+}
+.window img { width: 100%; height: auto; aspect-ratio: 1308 / 849; }
+.window video { display: block; width: 100%; max-width: 100%; height: auto; aspect-ratio: 16 / 9; background: #0a0a0b; }
+.promo { position: relative; }
+.sound-btn {
+  position: absolute; top: 1rem; right: 1rem; z-index: 2;
+  display: inline-flex; align-items: center; gap: .5rem;
+  padding: .6rem 1rem; border-radius: 999px; border: 0; cursor: pointer;
+  background: var(--amber); color: var(--amber-ink); font: 700 .9rem var(--f-body);
+  box-shadow: 0 6px 20px rgba(0,0,0,.45);
+  animation: pulse 1.8s ease-in-out infinite;
+}
+.sound-btn svg { width: 18px; height: 18px; }
+.sound-btn:focus-visible { outline: 2px solid var(--chalk); outline-offset: 3px; }
+@keyframes pulse { 50% { transform: scale(1.06); } }
+.hero { padding-bottom: clamp(3rem, 6vw, 4.5rem) !important; }
+.hero .window { width: 100%; max-width: min(100%, calc((100svh - 150px) * 16 / 9)); justify-self: center; position: relative; z-index: 1; }
+
+/* ---------- stats ---------- */
+.stats { background: var(--amber); color: var(--amber-ink); padding-block: 3rem; }
+.stats dl { margin: 0; display: grid; grid-template-columns: repeat(4, 1fr); gap: 1.5rem; }
+.stats div { display: grid; gap: .2rem; }
+.stats dt { order: 2; font-weight: 600; font-size: .95rem; }
+.stats dd { order: 1; margin: 0; font: 800 clamp(2rem, 5vw, 3.2rem)/1 var(--f-display); letter-spacing: -.03em; font-variant-numeric: tabular-nums; }
+@media (max-width: 700px) { .stats dl { grid-template-columns: repeat(2, 1fr); } }
+
+/* ---------- versus ---------- */
+.versus { display: grid; grid-template-columns: 1fr 1fr; gap: 1.2rem; }
+.vcol { padding: 1.8rem; border-radius: 14px; border: 1px solid var(--line); min-width: 0; }
+.vcol h3 { font: 700 var(--s0)/1.3 var(--f-mono); text-transform: uppercase; letter-spacing: .1em; margin-bottom: 1.2rem; }
+.vcol ul { list-style: none; margin: 0; padding: 0; display: grid; gap: .85rem; }
+.vcol li { display: grid; grid-template-columns: 1.4rem 1fr; gap: .6rem; }
+.vcol li::before { font-weight: 700; }
+.vcol.bad h3 { color: var(--muted); }
+.vcol.bad li { color: var(--muted); }
+.vcol.bad li::before { content: "✕"; color: var(--red); }
+.vcol.good { background: var(--panel); border-color: color-mix(in srgb, var(--amber) 45%, var(--line)); }
+.vcol.good h3 { color: var(--amber); }
+.vcol.good li::before { content: "✓"; color: var(--amber); }
+@media (max-width: 760px) { .versus { grid-template-columns: 1fr; } }
+
+/* ---------- features ---------- */
+.features { background: var(--panel); border-block: 1px solid var(--line); }
+.fgrid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 2.6rem 2.2rem; }
+.feat { display: grid; gap: .55rem; align-content: start; min-width: 0; }
+.feat .ic {
+  width: 44px; height: 44px; border-radius: 12px; display: grid; place-items: center;
+  background: color-mix(in srgb, var(--amber) 14%, transparent); color: var(--amber); margin-bottom: .4rem;
+}
+.feat .ic svg { width: 22px; height: 22px; }
+.feat h3 { font: 700 1.15rem/1.3 var(--f-body); }
+.feat p { color: var(--muted); }
+@media (max-width: 900px) { .fgrid { grid-template-columns: repeat(2, 1fr); } }
+@media (max-width: 560px) { .fgrid { grid-template-columns: 1fr; } }
+
+/* ---------- watch split ---------- */
+.split { display: grid; grid-template-columns: 1.25fr 1fr; gap: 3rem; align-items: center; }
+.split > * { min-width: 0; }
+.split .window { margin-top: 0; }
+.points { list-style: none; margin: 1.8rem 0 0; padding: 0; display: grid; gap: 1.2rem; }
+.points li { display: grid; gap: .2rem; padding-left: 1rem; border-left: 2px solid var(--line); }
+.points li strong { color: var(--chalk); }
+.points li span { color: var(--muted); }
+.keys { margin-top: 2rem; display: flex; flex-wrap: wrap; gap: .5rem .9rem; color: var(--muted); font-size: var(--s-1); align-items: center; }
+kbd {
+  font: 600 .8rem/1 var(--f-mono); color: var(--chalk); background: var(--panel-2);
+  border: 1px solid var(--line); border-bottom-width: 3px; border-radius: 6px; padding: .3rem .5rem;
+}
+@media (max-width: 900px) { .split { grid-template-columns: 1fr; } }
+
+/* ---------- channels ---------- */
+.chans { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 320px), 1fr)); gap: .8rem; }
+.chan {
+  display: grid; grid-template-columns: 48px 1fr auto; gap: 1rem; align-items: center;
+  padding: 1rem 1.2rem; border-radius: 12px; background: var(--panel); border: 1px solid var(--line);
+}
+.chan > div { min-width: 0; }
+.av { width: 48px; height: 48px; border-radius: 50%; display: grid; place-items: center; font: 700 .9rem var(--f-display); color: #fff; }
+.chan h3 { font: 700 1rem/1.3 var(--f-body); }
+.chan p { color: var(--muted); font-size: var(--s-1); }
+.chan .n { font: 600 .85rem var(--f-mono); color: var(--amber); font-variant-numeric: tabular-nums; text-align: right; white-space: nowrap; }
+.lang { display: inline-block; font: 600 .68rem/1 var(--f-mono); letter-spacing: .08em; padding: .25rem .4rem; border-radius: 4px; margin-left: .35rem; vertical-align: 2px; }
+.lang.bd { background: color-mix(in srgb, var(--amber) 20%, transparent); color: var(--amber); }
+.lang.en { background: var(--panel-2); color: var(--muted); }
+.note { margin-top: 1.4rem; color: var(--muted); font-size: var(--s-1); }
+
+/* ---------- under the hood ---------- */
+.hood { background: var(--panel); border-block: 1px solid var(--line); }
+.pipe { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(5, 1fr); gap: 1rem; counter-reset: step; }
+.pipe li { position: relative; padding: 1.3rem 1.1rem; border-radius: 12px; background: var(--ink); border: 1px solid var(--line); counter-increment: step; display: grid; gap: .5rem; align-content: start; min-width: 0; }
+.pipe li::before { content: counter(step, decimal-leading-zero); font: 700 .8rem var(--f-mono); color: var(--amber); }
+.pipe code { font: 600 .82rem var(--f-mono); color: var(--chalk); }
+.pipe p { color: var(--muted); font-size: .92rem; line-height: 1.5; }
+@media (max-width: 960px) { .pipe { grid-template-columns: repeat(2, 1fr); } }
+@media (max-width: 520px) { .pipe { grid-template-columns: 1fr; } }
+.stack { margin-top: 2.4rem; display: flex; flex-wrap: wrap; gap: .5rem; }
+.stack span { font: 500 .82rem var(--f-mono); padding: .4rem .7rem; border: 1px solid var(--line); border-radius: 999px; color: var(--muted); }
+
+/* ---------- download ---------- */
+.dl { display: grid; grid-template-columns: repeat(3, 1fr); gap: 1rem; }
+.os { padding: 1.5rem; border-radius: 14px; border: 1px solid var(--line); background: var(--panel); display: grid; gap: .9rem; align-content: start; min-width: 0; }
+.os.main { border-color: var(--amber); }
+.os h3 { font: 700 1.2rem/1.2 var(--f-display); display: flex; justify-content: space-between; align-items: baseline; gap: .5rem; flex-wrap: wrap; }
+.badge { font: 600 .7rem/1 var(--f-mono); letter-spacing: .08em; text-transform: uppercase; padding: .35rem .5rem; border-radius: 4px; }
+.badge.ok { background: var(--amber); color: var(--amber-ink); }
+.badge.pre { background: var(--panel-2); color: var(--muted); }
+.os p { color: var(--muted); font-size: .95rem; }
+pre {
+  margin: 0; padding: .8rem 1rem; border-radius: 8px; background: var(--ink); border: 1px solid var(--line);
+  font: 400 .8rem/1.6 var(--f-mono); color: var(--chalk); overflow-x: auto;
+}
+pre .c { color: var(--muted); }
+pre .k { color: var(--amber); }
+@media (max-width: 900px) { .dl { grid-template-columns: 1fr; } }
+.req { margin-top: 1.4rem; color: var(--muted); font-size: var(--s-1); max-width: 75ch; }
+
+/* ---------- contribute ---------- */
+.contrib { display: grid; grid-template-columns: 1fr 1.1fr; gap: 3rem; align-items: center; }
+.contrib > * { min-width: 0; }
+@media (max-width: 900px) { .contrib { grid-template-columns: 1fr; } }
+
+/* ---------- final cta ---------- */
+.final { text-align: left; }
+.final .box {
+  border-radius: 20px; padding: clamp(2rem, 5vw, 3.5rem);
+  background: var(--amber); color: var(--amber-ink); display: grid; gap: 1.2rem; justify-items: start;
+}
+.final h2 { font: 800 clamp(1.8rem, 4.5vw, 3rem)/1.05 var(--f-display); letter-spacing: -.03em; max-width: 18ch; }
+.final p { max-width: 55ch; font-size: 1.1rem; }
+.final .bn { font-weight: 600; }
+.final .btn-solid { background: var(--amber-ink); color: var(--amber); border-color: var(--amber-ink); }
+.final .btn-solid:hover { background: #000; border-color: #000; }
+.final .btn-ghost { color: var(--amber-ink); border-color: color-mix(in srgb, var(--amber-ink) 35%, transparent); }
+.final .btn-ghost:hover { border-color: var(--amber-ink); }
+
+footer { border-top: 1px solid var(--line); padding-block: 2rem; color: var(--muted); font-size: var(--s-1); }
+footer .wrap { display: flex; flex-wrap: wrap; gap: 1rem 2rem; justify-content: space-between; align-items: center; }
+footer a { color: var(--chalk); }
+</style>
+</head>
+<body>
+
+<nav class="nav" aria-label="Main">
+  <div class="wrap">
+    <a class="brand" href="#top"><img src="assets/logo.png" alt="" width="34" height="34">Open<b>Lecture</b></a>
+    <ul>
+      <li><a href="#why">Why</a></li>
+      <li><a href="#features">Features</a></li>
+      <li><a href="#channels">Channels</a></li>
+      <li><a href="#hood">Under the hood</a></li>
+    </ul>
+    <a class="btn btn-solid" href="#download">Download</a>
+  </div>
+</nav>
+
+<header class="hero" id="top">
+  <div class="wrap">
+    <span class="tag">v3.0.1 &middot; <em>free &amp; open source</em> &middot; AGPL-3.0</span>
+    <h1>Lectures, <span class="hl">without the rabbit hole.</span></h1>
+    <p class="bn-line bn" lang="bn">পড়তে বসে আর হারিয়ে যাওয়া নয়।</p>
+    <p class="lede">Open Lecture is a native desktop app for watching educational YouTube lectures. Open it and you get a library of courses from OnnoRokom Pathshala, Khan Academy, MIT OCW and more. No trending page, no Shorts, no comment wars. Just the next lecture.</p>
+    <div class="cta">
+      <a class="btn btn-solid" href="#download">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12m0 0l-5-5m5 5l5-5M4 20h16"/></svg>
+        Download for Linux
+      </a>
+      <a class="btn btn-ghost" href="https://github.com/mradifhassan/focustube-c">
+        <svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 .5a11.5 11.5 0 0 0-3.64 22.41c.58.1.79-.25.79-.56v-2c-3.2.7-3.88-1.37-3.88-1.37-.52-1.33-1.28-1.69-1.28-1.69-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.7 1.26 3.36.96.1-.75.4-1.26.73-1.55-2.55-.29-5.24-1.28-5.24-5.68 0-1.26.45-2.28 1.19-3.09-.12-.29-.52-1.46.11-3.05 0 0 .97-.31 3.17 1.18a11 11 0 0 1 5.77 0c2.2-1.49 3.17-1.18 3.17-1.18.63 1.59.23 2.76.11 3.05.74.81 1.19 1.83 1.19 3.09 0 4.41-2.69 5.38-5.25 5.67.41.36.78 1.06.78 2.14v3.17c0 .31.21.67.8.56A11.5 11.5 0 0 0 12 .5z"/></svg>
+        View on GitHub
+      </a>
+    </div>
+    <p class="fine">Packages for Debian/Ubuntu, Fedora and Arch. Windows and macOS preview builds available.</p>
+    <figure class="window promo" style="margin-inline:0">
+      <button class="sound-btn" id="soundBtn" type="button" hidden>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5L6 9H2v6h4l5 4V5z"/><path d="M15.5 8.5a5 5 0 0 1 0 7M19 5a10 10 0 0 1 0 14"/></svg>
+        Tap for sound
+      </button>
+      <video id="promoVideo" src="assets/promo.mp4" poster="assets/poster.jpg" width="1280" height="720" playsinline controls preload="auto" aria-label="Open Lecture promo video: the home feed, the course library and the watch page."></video>
+    </figure>
+  </div>
+</header>
+
+<div class="stats">
+  <div class="wrap">
+    <dl>
+      <div><dt>lectures in the built-in library</dt><dd>2,078</dd></div>
+      <div><dt>curated playlists</dt><dd>98</dd></div>
+      <div><dt>educational channels, Bangla first</dt><dd>7</dd></div>
+      <div><dt>browser engines or webviews</dt><dd>0</dd></div>
+    </dl>
+  </div>
+</div>
+
+<section id="why">
+  <div class="wrap">
+    <div class="head">
+      <span class="eyebrow">Why Open Lecture</span>
+      <h2 class="h2">YouTube is a great teacher<br>and a terrible study room.</h2>
+      <p class="lede">You open a calculus lecture, and twenty minutes later you are watching something else entirely. Open Lecture keeps the teaching and leaves out the rest.</p>
+    </div>
+    <div class="versus">
+      <div class="vcol bad">
+        <h3>Studying in a browser tab</h3>
+        <ul>
+          <li>A home feed tuned to keep you watching anything</li>
+          <li>Shorts, trending and autoplay pulling you away</li>
+          <li>Comment sections and recommendations beside every lecture</li>
+          <li>A heavy browser eating memory on a modest laptop</li>
+          <li>Losing your place in a 34-part course</li>
+        </ul>
+      </div>
+      <div class="vcol good">
+        <h3>Studying in Open Lecture</h3>
+        <ul>
+          <li>A home feed made only of hand-picked lectures</li>
+          <li>Up Next follows your playlist, in order</li>
+          <li>The watch page shows the video, its description and the course. Nothing else.</li>
+          <li>A small native app written in C, light on older hardware</li>
+          <li>Resume exactly where you stopped, with a Continue Watching row</li>
+        </ul>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="features" id="features">
+  <div class="wrap">
+    <div class="head">
+      <span class="eyebrow">Features</span>
+      <h2 class="h2">Everything a study session needs.</h2>
+    </div>
+    <div class="fgrid">
+      <div class="feat">
+        <div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5V5a2 2 0 0 1 2-2h14v16H6.5A2.5 2.5 0 0 0 4 21.5v0A2.5 2.5 0 0 0 6.5 24H20"/><path d="M8 7h8M8 11h6"/></svg></div>
+        <h3>A curated library</h3>
+        <p>Courses from seven trusted channels are built in. Filter by Science &amp; Physics or Technology &amp; Math, or jump into a full playlist.</p>
+      </div>
+      <div class="feat">
+        <div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg></div>
+        <h3>Bangla comes first</h3>
+        <p>Bangla and local playlists for SSC and HSC are listed before English ones. Audio prefers the original or Bangla track.</p>
+      </div>
+      <div class="feat">
+        <div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5M12 7v5l3 2"/></svg></div>
+        <h3>Resume and history</h3>
+        <p>Your position is saved as you watch. Continue Watching shows progress, and you can remove single entries or clear everything.</p>
+      </div>
+      <div class="feat">
+        <div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2L4 14h7l-1 8 9-12h-7l1-8z"/></svg></div>
+        <h3>Smooth on modest hardware</h3>
+        <p>Prefers H.264 so your GPU can decode it, never picks AV1, and keeps audio and video in sync even on a shaky connection.</p>
+      </div>
+      <div class="feat">
+        <div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/></svg></div>
+        <h3>Playlist-aware queue</h3>
+        <p>Up Next follows the course with repeat and shuffle. The next lecture is loaded in the background, so Next opens instantly.</p>
+      </div>
+      <div class="feat">
+        <div class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="10" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg></div>
+        <h3>Free, open and private</h3>
+        <p>No account, no sign-in. Settings and history stay in one file on your own computer. The code is AGPL-3.0 for anyone to read and improve.</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section id="watch">
+  <div class="wrap split">
+    <figure class="window" style="margin:0">
+      <img src="assets/watch.webp" width="1308" height="849" alt="Open Lecture watch page playing an HSC Higher Mathematics differentiation lecture, with the full 34-video playlist in the sidebar.">
+    </figure>
+    <div>
+      <span class="eyebrow">The watch page</span>
+      <h2 class="h2" style="margin-top:1rem">One lecture.<br>One course beside it.</h2>
+      <ul class="points">
+        <li><strong>The course, not the algorithm</strong><span>The sidebar shows the playlist you are in, with the current lecture scrolled to the top.</span></li>
+        <li><strong>Lecture details up front</strong><span>Subject, topic, class and teacher, straight from the description.</span></li>
+        <li><strong>Study-friendly controls</strong><span>0.75× to 2× speed, four quality levels, fullscreen, and volume that remembers itself.</span></li>
+      </ul>
+      <div class="keys">
+        <span><kbd>Space</kbd> play / pause</span>
+        <span><kbd>←</kbd> <kbd>→</kbd> 10 s</span>
+        <span><kbd>↑</kbd> <kbd>↓</kbd> volume</span>
+        <span><kbd>F</kbd> fullscreen</span>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section id="channels" style="padding-top:0">
+  <div class="wrap">
+    <div class="head">
+      <span class="eyebrow">Built-in channels</span>
+      <h2 class="h2">From SSC basics to MIT lectures.</h2>
+      <p class="lede">Every lecture in the app comes from a channel that teaches for free. Here is what ships today.</p>
+    </div>
+    <div class="chans">
+      <div class="chan"><span class="av" style="background:#5b4ee0">OP</span><div><h3>OnnoRokom Pathshala<span class="lang bd">BN</span></h3><p>SSC &amp; HSC math, physics, chemistry</p></div><span class="n">82 playlists</span></div>
+      <div class="chan"><span class="av" style="background:#0f766e">আ</span><div><h3><span class="bn">আলকেমি</span> (Alchemy)<span class="lang bd">BN</span></h3><p>Science explained in Bangla</p></div><span class="n">3 playlists</span></div>
+      <div class="chan"><span class="av" style="background:#b45309">1H</span><div><h3>One Hour Classroom<span class="lang bd">BN</span></h3><p>Full topics in one sitting</p></div><span class="n">2 playlists</span></div>
+      <div class="chan"><span class="av" style="background:#9d174d">LB</span><div><h3>Logical Beliefs<span class="lang bd">BN</span></h3><p>Reasoning, science and ideas</p></div><span class="n">8 playlists</span></div>
+      <div class="chan"><span class="av" style="background:#15803d">KA</span><div><h3>Khan Academy<span class="lang en">EN</span></h3><p>Foundations across subjects</p></div><span class="n">127 videos</span></div>
+      <div class="chan"><span class="av" style="background:#991b1b">MIT</span><div><h3>MIT OCW<span class="lang en">EN</span></h3><p>University courses from MIT</p></div><span class="n">282 videos</span></div>
+      <div class="chan"><span class="av" style="background:#1d4ed8">OC</span><div><h3>The Organic Chemistry Tutor<span class="lang en">EN</span></h3><p>Chemistry, physics and math drills</p></div><span class="n">144 videos</span></div>
+    </div>
+    <p class="note">Want another channel? Adding one is a single C file. See <a href="#contribute">how to contribute</a>.</p>
+  </div>
+</section>
+
+<section class="hood" id="hood">
+  <div class="wrap">
+    <div class="head">
+      <span class="eyebrow">Under the hood</span>
+      <h2 class="h2">Written in C. No Electron, no webview.</h2>
+      <p class="lede">Open Lecture began as an Electron and React app and was rewritten from scratch in C with GTK4. Each view is built once and updated in place, so moving between pages never rebuilds the window. Here is what happens when you press play.</p>
+    </div>
+    <ol class="pipe">
+      <li><code>api.c</code><p>yt-dlp resolves the streams on a background thread. H.264 wins, VP9 is the fallback, AV1 is skipped.</p></li>
+      <li><code>cache</code><p>The result is cached for four hours in memory and on disk, so switching quality needs no new lookup.</p></li>
+      <li><code>player.c</code><p>FFmpeg opens video and audio in parallel, with read-ahead queues of 32 MiB and 4 MiB.</p></li>
+      <li><code>sync</code><p>Frames are paced against the SDL2 audio clock with a one-second cushion. If video falls behind, it catches up.</p></li>
+      <li><code>prefetch</code><p>While you watch, the next lecture in the playlist is resolved, so Next starts right away.</p></li>
+    </ol>
+    <div class="stack" aria-label="Technology used">
+      <span>C11</span><span>GTK4</span><span>FFmpeg</span><span>SDL2</span><span>libcurl</span><span>json-c</span><span>Cairo &amp; Pango</span><span>Meson + Ninja</span><span>200-check UI smoke test</span>
+    </div>
+  </div>
+</section>
+
+<section id="download">
+  <div class="wrap">
+    <div class="head">
+      <span class="eyebrow">Download</span>
+      <h2 class="h2">Install it in a minute.</h2>
+      <p class="lede">Get the package for your system from the <a href="https://github.com/mradifhassan/focustube-c/releases/latest">latest release</a>, then install it with one command.</p>
+    </div>
+    <div class="dl">
+      <div class="os main">
+        <h3>Linux <span class="badge ok">Supported</span></h3>
+        <p>Debian / Ubuntu, Fedora / RHEL and Arch. Appears in your app menu on KDE, GNOME and Xfce.</p>
+        <pre><span class="c"># Debian / Ubuntu</span>
+<span class="k">sudo</span> apt install ./openlecture_*.deb
+<span class="c"># Fedora</span>
+<span class="k">sudo</span> dnf install ./openlecture-*.rpm
+<span class="c"># Arch</span>
+<span class="k">sudo</span> pacman -U ./openlecture-*.pkg.tar.zst</pre>
+      </div>
+      <div class="os">
+        <h3>Windows <span class="badge pre">Preview</span></h3>
+        <p>Run <code>OpenLecture-Setup.exe</code>, or unzip the portable build and start <code>bin\openlecture.exe</code>. yt-dlp is included.</p>
+        <p>The build is unsigned, so SmartScreen may ask you to confirm.</p>
+      </div>
+      <div class="os">
+        <h3>macOS <span class="badge pre">Preview</span></h3>
+        <p>Open the <code>.dmg</code> and drag Open Lecture to Applications. yt-dlp is included. Then clear the download quarantine once:</p>
+        <pre>xattr -dr com.apple.quarantine \
+  /Applications/Open\ Lecture.app</pre>
+      </div>
+    </div>
+    <p class="req">Open Lecture needs a current <a href="https://github.com/yt-dlp/yt-dlp">yt-dlp</a> to find the video streams. On Linux, install the latest release in <code>~/.local/bin</code>, because distro packages are often too old. Prefer to build it yourself? Run <code>meson setup builddir</code> and <code>ninja -C builddir</code>.</p>
+  </div>
+</section>
+
+<section id="contribute" style="padding-top:0">
+  <div class="wrap contrib">
+    <div>
+      <span class="eyebrow">Contribute</span>
+      <h2 class="h2" style="margin-top:1rem">Add a lecture with one line of C.</h2>
+      <p class="lede" style="margin-top:1rem">Each channel lives in its own file under <code>src/catalog_data/</code>. Add a video, a playlist or a whole channel without touching the UI code. It is a friendly first pull request for anyone learning C.</p>
+    </div>
+    <pre><span class="c">/* src/catalog_data/onnorokom_pathshala.c */</span>
+<span class="k">FT_SEED_VIDEO</span>("VIDEO_ID",
+              "01. Continuous &amp; Discontinuous Function",
+              "6:11",
+              "Subject: Math\nClass: HSC 1st Year"),</pre>
+  </div>
+</section>
+
+<section class="final" style="padding-top:0">
+  <div class="wrap">
+    <div class="box">
+      <h2>Your next lecture is one click away.</h2>
+      <p class="bn" lang="bn">মনোযোগ থাকুক শেখায়। ফ্রি, ওপেন সোর্স, সবার জন্য।</p>
+      <div class="cta">
+        <a class="btn btn-solid" href="https://github.com/mradifhassan/focustube-c/releases/latest">Get Open Lecture</a>
+        <a class="btn btn-ghost" href="https://github.com/mradifhassan/focustube-c">Star on GitHub</a>
+      </div>
+    </div>
+  </div>
+</section>
+
+<footer>
+  <div class="wrap">
+    <span>Open Lecture &middot; made by <a href="https://github.com/mradifhassan">Muhammad Radif Hassan</a></span>
+    <span>Free software under the <a href="https://github.com/mradifhassan/focustube-c/blob/main/LICENSE">GNU AGPL-3.0</a>. Lectures belong to their creators.</span>
+  </div>
+</footer>
+
+<script>
+/* Promo video: plays when 15% of it is on screen, pauses when it leaves.
+   It tries to play WITH sound first. If the browser blocks that (it does until
+   the visitor has clicked or pressed a key on the page), it plays muted and
+   shows a "Tap for sound" button. The first click or key press anywhere on the
+   page turns the sound on. */
+(function () {
+  var v = document.getElementById('promoVideo');
+  var btn = document.getElementById('soundBtn');
+  if (!v) return;
+  var userMuted = false;
+  var auto = false;   /* true while the script itself changes muted */
+  function setMuted(m) { auto = true; v.muted = m; setTimeout(function () { auto = false; }, 50); }
+
+  function syncBtn() { btn.hidden = !(v.muted && !v.paused && !userMuted); }
+
+  function start() {
+    setMuted(userMuted);
+    var p = v.play();
+    if (p && p.catch) p.catch(function () {
+      setMuted(true);
+      v.play().catch(function () {});
+    });
+  }
+
+  function unmute() {
+    userMuted = false;
+    setMuted(false);
+    if (v.paused) v.play().catch(function () {});
+    syncBtn();
+  }
+
+  btn.addEventListener('click', function (e) { e.stopPropagation(); unmute(); });
+
+  /* First real interaction anywhere on the page unlocks sound. */
+  function firstGesture(e) {
+    if (e.target === v) return;   /* let the video's own controls work */
+    if (!v.paused && v.muted && !userMuted) unmute();
+  }
+  document.addEventListener('pointerdown', firstGesture, true);
+  document.addEventListener('keydown', firstGesture, true);
+
+  /* If the visitor mutes with the player's own button, respect that. */
+  v.addEventListener('volumechange', function () {
+    if (auto) { syncBtn(); return; }
+    userMuted = v.muted;
+    syncBtn();
+  });
+  v.addEventListener('play', syncBtn);
+  v.addEventListener('pause', syncBtn);
+
+  if ('IntersectionObserver' in window) {
+    new IntersectionObserver(function (entries) {
+      var e = entries[0];
+      if (e.isIntersecting) { if (v.paused && !v.ended) start(); }
+      else if (!v.paused) v.pause();
+    }, { threshold: 0.15 }).observe(v);
+  }
+  v.addEventListener('ended', function () { v.currentTime = 0; });
+})();
+</script>
+</body>
+</html>
