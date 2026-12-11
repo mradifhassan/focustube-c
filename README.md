@@ -9,7 +9,9 @@ JavaScript runtime, and no webview.
   <img src="data/icons/hicolor/256x256/apps/openlecture.png" alt="Open Lecture" width="128">
 </p>
 
-<video src="view/assets/promo.mp4" width="100%" muted controls></video>
+[![Open Lecture promo video](view/assets/poster.jpg)](view/assets/promo.mp4)
+
+*Click the preview to watch the 34-second demo.*
 
 ## Download
 
